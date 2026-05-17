@@ -6,776 +6,770 @@ PPT设计基因和视觉指导相关提示词
 from typing import Dict, Any
 import logging
 
+from .system_prompts import SystemPrompts
+from .prompt_utils import apply_page_number_prompt_filter
+from ..prompt_asset_service import strip_base64_image_payloads_for_prompt
+
 logger = logging.getLogger(__name__)
 
 
 def _is_image_service_enabled() -> bool:
     """检查图片服务是否启用和可用"""
     try:
-        # 尝试获取图片服务实例
         from ..service_instances import get_ppt_service
         ppt_service = get_ppt_service()
 
-        # 检查图片服务是否存在且已初始化
-        if not ppt_service.image_service:
+        if not ppt_service.image_service or not ppt_service.image_service.initialized:
             return False
 
-        # 检查图片服务是否已初始化
-        if not ppt_service.image_service.initialized:
-            return False
-
-        # 检查是否有可用的提供者
         from ..image.providers.base import provider_registry
-
-        # 检查是否有AI生成提供者
         generation_providers = provider_registry.get_generation_providers(enabled_only=True)
-
-        # 检查是否有网络搜索提供者
         search_providers = provider_registry.get_search_providers(enabled_only=True)
-
-        # 检查是否有本地存储提供者（总是可用）
         storage_providers = provider_registry.get_storage_providers(enabled_only=True)
 
-        # 如果有任何可用的提供者（AI生成、网络搜索或本地存储），则认为服务可用
-        has_providers = len(generation_providers) > 0 or len(search_providers) > 0 or len(storage_providers) > 0
-
-        logger.debug(f"Image service status: initialized={ppt_service.image_service.initialized}, "
-                    f"generation_providers={len(generation_providers)}, "
-                    f"search_providers={len(search_providers)}, "
-                    f"storage_providers={len(storage_providers)}")
-
-        return has_providers
-
-    except Exception as e:
-        logger.debug(f"Failed to check image service status: {e}")
+        return bool(generation_providers or search_providers or storage_providers)
+    except Exception:
         return False
 
 
 class DesignPrompts:
-    """PPT设计基因和视觉指导相关的提示词集合"""
-    
-    @staticmethod
-    def get_style_gene_extraction_prompt(template_code: str) -> str:
-        """获取设计基因提取提示词"""
-        return f"""作为专业的UI/UX设计师，请分析以下HTML模板代码，提取其核心设计基因。
+    """PPT 设计提示词构建器。
 
-**模板代码：**
-```html
-{template_code}
-```
+    所有 _build_* 方法返回可嵌入的上下文片段；
+    所有 get_* 方法返回完整的、可直接发送给 LLM 的提示词。
+    """
 
-请从以下维度分析并提取设计基因：
-
-1. **色彩系统**：主色调、辅助色、背景色、文字色等
-2. **字体系统**：字体族、字号层级、字重搭配等
-3. **布局结构**：页面布局、间距规律、对齐方式等
-4. **视觉元素**：边框样式、阴影效果、圆角设计等
-5. **交互效果**：动画效果、悬停状态、过渡效果等
-6. **组件风格**：按钮样式、卡片设计、图标风格等
-
-请以结构化的方式输出设计基因，包含具体的CSS属性值和设计规律，以便后续页面能够保持一致的视觉风格。
-
-输出格式：
-- 每个维度用明确的标题分隔
-- 提供具体的CSS属性和数值
-- 说明设计规律和应用场景
-- 突出关键的视觉特征"""
+    # ================================================================
+    # 一、统一的上下文构建块（已合并精简）
+    # ================================================================
 
     @staticmethod
-    def get_unified_design_guide_prompt(slide_data: Dict[str, Any], page_number: int, total_pages: int) -> str:
-        """获取统一设计指导提示词"""
+    def _finalize_prompt(prompt: str, confirmed_requirements: Dict[str, Any] = None) -> str:
+        return apply_page_number_prompt_filter(prompt, confirmed_requirements)
 
-        # 处理图片信息 - 只有在图片服务启用且有图片信息时才包含
-        images_context = ""
-        if _is_image_service_enabled() and 'images_summary' in slide_data:
-            images_context = f"""
+    # -- 核心约束块（合并原先的 fixed_canvas_strategy + html_guardrails + layout_priority）--
+    @staticmethod
+    def _build_canvas_system_context() -> str:
+        return """
+**固定画布系统**
+- 1280×720 外框约束先行，overflow:hidden；三段式骨架（页眉/主体/页脚），页眉页脚不可压缩。
+- 先做高度预算再设计；间距用 gap/百分比/clamp()，避免大号固定 padding/margin 硬顶。
+- 根容器 1280×720 + overflow:hidden；锚点区稳定，主内容区 flex:1 / grid minmax(0,1fr)，所有 flex/grid item 显式 min-height:0; min-width:0。
+- 溢出时优先删减/分组/限高，不挤压锚点区；装饰和间距可在内容偏多时回收空间。
+- 版面取舍：优先守住完整容纳和锚点稳定，再决定装饰强度与版式复杂度。
+""".strip()
 
+    # -- 内容与设计质量（合并原先 content_quality + slide_generation_principles）--
+    @staticmethod
+    def _build_design_quality_context() -> str:
+        return """
+**内容与设计质量**
+- 信息密度与主题复杂度相称：先建立事实和层次，再加入装饰。
+- 留白服务于分组和节奏，不替代内容；背景、数据、结论形成有区分度的前后层次。
+- 先为页面建立清晰的第一视觉落点，再展开阅读动线。
+- 通过分组、对比、层叠、方向变化或留白张力建立主次关系——即使内容项数量对等，也通过尺寸、位置、色彩重量的差异制造视觉层次。
+- 当内容偏多时，优先换一种更合适的组织方式，再考虑压缩细节。
+""".strip()
 
-**图片设计指导要求：**
-- 请充分考虑这些图片资源在设计中的运用
-- 根据图片的用途、内容描述和尺寸信息提供具体的布局建议
-- 考虑图片的实际尺寸（宽度x高度）来优化布局和比例
-- 根据图片文件大小和格式选择合适的显示方式
-- 确保图片与页面内容的协调性和视觉平衡
-- 提供图片样式和位置的优化建议
-"""
+    # -- 模板理解方向 --
+    @staticmethod
+    def _build_template_guidance_context() -> str:
+        return """
+**模板理解方向**
+把模板 HTML 原文当作视觉母语和边界参考，优先继承其中稳定的配色、字体、材质、组件气质与锚点关系。
+普通内容页更适合把变化放在主内容区，让标题区、页码区继续沿着模板里的结构与位置关系展开。
+如果需要新的间距、体量或强调方式，尽量从模板原文和内容逻辑中推导，让结果既有变化也仍然像同一套设计系统。
+""".strip()
 
-        return f"""作为资深的PPT设计师，请为以下幻灯片生成全面的创意设计指导，包含创意变化指导和内容驱动的设计建议：
+    # -- 创意思考方向（正面引导替代禁令）--
+    @staticmethod
+    def _build_creative_direction_context() -> str:
+        return """
+**创意方向**
+先明确这一页的核心任务（聚焦/展开/对比/总结/转场），再确定视觉重心和阅读路径，最后决定空间组织和装饰策略。
+装饰和点缀放大构图，但不能替代构图。
+""".strip()
 
-**完整幻灯片数据：**
+    # -- HTML输出格式 --
+    @staticmethod
+    def _build_html_output_context() -> str:
+        return """
+**输出格式**
+只返回 ```html ... ``` 代码块，以 `<!DOCTYPE html>` 开始、`</html>` 结束，不附加解释。
+""".strip()
+
+    # -- 图片使用 --
+    @staticmethod
+    def _build_image_usage_context() -> str:
+        return """
+**图片使用**
+图片服务于内容重点，不喧宾夺主。根据实际用途决定位置、裁切与样式，按需使用蒙版或边框。
+""".strip()
+
+    # -- 生成自检（精简为两个关键问题）--
+    @staticmethod
+    def _build_generation_self_check_context() -> str:
+        return """
+**输出前自检**
+- 主内容区是否围绕当前页任务重新组织，而不是直接沿用模板骨架？
+- 标题区、页码区等锚点是否来自模板原文，调整时能否在模板或内容逻辑中说清依据？
+""".strip()
+
+    # -- 版式工具箱（仅在 Layer 1/2 级别使用，单页生成不再注入）--
+    @staticmethod
+    def _build_layout_mastery_context() -> str:
+        return """
+**版式参考工具箱（帮助推理，不做硬性要求）**
+- 栅格与空间：版心、天头/地脚、水槽、模块化栅格、分栏网格、基线网格、安全边界
+- 视觉动线：古腾堡图表、F型、Z型、第一落幅/视觉锚点、引导线、格式塔分组
+- 版式结构：三分法、非对称平衡、砌体/瀑布流、满版全画幅、对角线构图、黄金比例、时间线
+- 对齐与微排版：悬挂缩进、孤寡行控制、视觉边界补偿、层级跃升
+- 破局手法：破格、叠层、截断感、跨栏延展、留白张力、色彩重量倾斜
+""".strip()
+
+    # -- 资源可达性与性能约束（系统级，注入到关键 prompt 中）--
+    @staticmethod
+    def _build_resource_context() -> str:
+        return SystemPrompts.get_resource_performance_prompt()
+
+    # ================================================================
+    # 二、项目简报构建
+    # ================================================================
+
+    @staticmethod
+    def _build_project_brief(confirmed_requirements: Dict[str, Any]) -> str:
+        confirmed_requirements = confirmed_requirements or {}
+        field_map = {
+            '主题': confirmed_requirements.get('topic') or confirmed_requirements.get('title'),
+            '项目类型': confirmed_requirements.get('type') or confirmed_requirements.get('scenario'),
+            '使用场景': confirmed_requirements.get('scenario'),
+            '目标受众': (confirmed_requirements.get('target_audience')
+                         or confirmed_requirements.get('custom_audience')),
+            '风格偏好': confirmed_requirements.get('ppt_style'),
+            '自定义风格补充': confirmed_requirements.get('custom_style_prompt'),
+        }
+        lines = [f"- {k}：{v}" for k, v in field_map.items() if v]
+        return "\n".join(lines) if lines else "- 未提供项目背景，请根据内容自行建立设计主张。"
+
+    @staticmethod
+    def _build_slide_images_context(slide_data: Dict[str, Any]) -> str:
+        if not (_is_image_service_enabled() and 'images_summary' in slide_data):
+            return ""
+        return f"\n\n{DesignPrompts._build_image_usage_context()}"
+
+    @staticmethod
+    def _build_template_html_context(template_html: str) -> str:
+        return strip_base64_image_payloads_for_prompt(template_html or "")
+
+    @staticmethod
+    def _build_locked_zones_context(template_html: str, page_number: int,
+                                     total_pages: int, slide_type: str,
+                                     slide_title: str = "") -> str:
+        is_first = page_number == 1
+        is_last = page_number == total_pages
+        is_catalog = slide_type in ("outline", "catalog", "directory", "agenda")
+        if not is_catalog and slide_title:
+            is_catalog = any(kw in slide_title for kw in ["目录", "大纲"])
+
+        if is_first or is_last or is_catalog or not template_html:
+            return ""
+
+        return """
+**稳定区域理解方向**
+结合上方模板 HTML 原文，自行识别标题区、页码区和其他稳定锚点。
+普通内容页更适合沿用这些区域的层级、位置关系和语气，只在主内容区重新组织信息。
+""".strip()
+
+    @staticmethod
+    def _normalize_page_guidance_type(slide_data: Dict[str, Any], page_number: int,
+                                       total_pages: int) -> str:
+        slide_data = slide_data or {}
+        title = str(slide_data.get("title") or "").strip()
+        slide_type = str(slide_data.get("slide_type") or slide_data.get("type") or "").strip().lower()
+
+        if page_number == 1:
+            return "cover"
+        if page_number == total_pages:
+            return "ending"
+        if slide_type in ("outline", "catalog", "directory", "agenda") or any(
+            kw in title for kw in ["目录", "大纲"]
+        ):
+            return "catalog"
+        if not slide_type or slide_type == "unknown":
+            return "content"
+        return slide_type
+
+    @staticmethod
+    def _get_page_guidance_type_label(guidance_type: str) -> str:
+        label_map = {
+            "cover": "首页/封面",
+            "catalog": "目录/大纲",
+            "transition": "章节过渡页",
+            "ending": "结尾/感谢",
+            "content": "普通内容页",
+        }
+        return label_map.get(guidance_type, f"{guidance_type} 类型页")
+
+    @staticmethod
+    def _build_page_type_guidance_overview(all_slides: list, total_pages: int) -> str:
+        groups: Dict[str, Dict[str, Any]] = {}
+        for idx in range(total_pages):
+            page_number = idx + 1
+            slide = (all_slides[idx] if all_slides and idx < len(all_slides) else {}) or {}
+            guidance_type = DesignPrompts._normalize_page_guidance_type(slide, page_number, total_pages)
+            title = str(slide.get("title") or f"第{page_number}页").strip()
+            entry = groups.setdefault(guidance_type, {
+                "label": DesignPrompts._get_page_guidance_type_label(guidance_type),
+                "pages": [],
+            })
+            entry["pages"].append(f"第{page_number}页《{title}》")
+
+        lines = []
+        for guidance_type, entry in groups.items():
+            pages = entry["pages"]
+            pages_text = "、".join(pages[:6])
+            if len(pages) > 6:
+                pages_text += f" 等 {len(pages)} 页"
+            lines.append(f"- TYPE: {guidance_type}（{entry['label']}）：{pages_text}")
+
+        return "\n".join(lines) if lines else "- TYPE: content（普通内容页）：请结合完整大纲自行归纳。"
+
+    # ================================================================
+    # 三、三层架构提示词（Layer 1：全局视觉宪法）
+    # ================================================================
+
+    @staticmethod
+    def get_global_visual_constitution_prompt(
+        confirmed_requirements: Dict[str, Any],
+        template_html: str, total_pages: int,
+        first_slide_data: Dict[str, Any] = None,
+    ) -> str:
+        project_brief = DesignPrompts._build_project_brief(confirmed_requirements)
+        template_context = DesignPrompts._build_template_html_context(template_html)
+
+        prompt = f"""请为一套 {total_pages} 页的 PPT 输出"全局视觉宪法"——只定规则，不涉及任何具体页面的布局。
+
+**项目简报**
+{project_brief}
+
+**参考模板 HTML 原文**
+{template_context}
+
+{DesignPrompts._build_template_guidance_context()}
+
+{DesignPrompts._build_canvas_system_context()}
+
+{DesignPrompts._build_layout_mastery_context()}
+
+请按以下结构输出：
+
+1. **整册视觉气质**
+   - 核心风格方向、色彩策略、装饰语言
+   - 首页与普通内容页的气质差异
+
+2. **固定画布规则**
+   - 1280×720 画布下的锚点预算策略
+   - 首页和尾页不显示页码；其他页面的页码锚点规则
+
+3. **给单页生成器的执行原则**
+   - 涵盖：布局选择、层级建立、配色使用、内容版式组织、模板边界
+
+要求：
+- 只输出全局规则，不涉及具体某一页
+- 规则要可执行，不要空泛形容
+- 给出方向和关系，让单页生成器根据内容自行推导具体值
+
+{DesignPrompts._build_resource_context()}"""
+        return DesignPrompts._finalize_prompt(prompt, confirmed_requirements)
+
+    # ================================================================
+    # 四、Layer 2：页面类型指导
+    # ================================================================
+
+    @staticmethod
+    def get_page_creative_briefs_prompt(
+        confirmed_requirements: Dict[str, Any],
+        all_slides: list, total_pages: int,
+        global_constitution: str,
+    ) -> str:
+        project_brief = DesignPrompts._build_project_brief(confirmed_requirements)
+        page_type_overview = DesignPrompts._build_page_type_guidance_overview(all_slides, total_pages)
+
+        slides_lines = []
+        for idx, slide in enumerate(all_slides or [], start=1):
+            if not isinstance(slide, dict):
+                continue
+            title = str(slide.get("title") or f"第{idx}页").strip()
+            slide_type = str(slide.get("slide_type") or slide.get("type") or "content").strip()
+            points = slide.get("content_points") or slide.get("content") or []
+            if isinstance(points, list):
+                pts = "；".join(str(p).strip()[:50] for p in points[:5] if str(p).strip())
+            else:
+                pts = str(points).strip()[:100]
+            line = f"{idx}. {title}（{slide_type}"
+            if pts:
+                line += f"；{pts}"
+            line += "）"
+            slides_lines.append(line)
+        slides_detail = "\n".join(slides_lines) if slides_lines else "(无大纲数据)"
+
+        prompt = f"""请为这套 {total_pages} 页 PPT 生成"页面类型指导"。
+
+**项目简报**
+{project_brief}
+
+**全局视觉方向（已确定，优先对齐）**
+{global_constitution}
+
+**完整大纲**
+{slides_detail}
+
+**页面类型概览**
+{page_type_overview}
+
+{DesignPrompts._build_layout_mastery_context()}
+
+**你的任务**
+按页面类型归纳指导，同类型只输出一次，共享方向、节奏和边界。
+变化空间写进"节奏与变化"或"弹性调节"；用弹性表达给单页生成器留空间。
+给出方向和关系而非具体数值。
+
+请严格按以下结构输出，每种类型只输出一次，沿用上方概览里的 TYPE 键名：
+
+## TYPE: cover
+- **适用页面**：覆盖哪些页面
+- **页面角色**：在整套 PPT 里的作用
+- **设计概念**：适合的高级排版/信息设计方向
+- **视觉焦点**：观众第一眼应该看到什么
+- **构图倾向**：适合怎样的空间关系和主次节奏
+- **节奏与变化**：同类型页面之间如何避免雷同
+- **创意边界**：哪些克制，哪些可以大胆
+- **弹性调节**：内容过多或过少时优先如何调整
+
+首页、目录页、尾页属于特殊页面，可相对自由地处理锚点关系。
+只输出页面类型指导，不附加解释。"""
+        return DesignPrompts._finalize_prompt(prompt, confirmed_requirements)
+
+    # 向后兼容别名
+    @staticmethod
+    def get_page_plan_prompt(*args, **kwargs) -> str:
+        return DesignPrompts.get_page_creative_briefs_prompt(*args, **kwargs)
+
+    # ================================================================
+    # 五、项目级与页面级设计指导
+    # ================================================================
+
+    @staticmethod
+    def get_project_design_guide_prompt(
+        confirmed_requirements: Dict[str, Any],
+        slides_summary: str, total_pages: int,
+        first_slide_data: Dict[str, Any] = None,
+        template_html: str = "",
+    ) -> str:
+        project_brief = DesignPrompts._build_project_brief(confirmed_requirements)
+        slides_summary = slides_summary or "(未提供大纲摘要)"
+        template_context = DesignPrompts._build_template_html_context(template_html)
+
+        prompt = f"""请为整套 PPT 生成一份"项目级创意设计指导"。
+
+输出全局可迁移的设计策略，而非某一页的局部答案。
+先阅读模板 HTML 原文判断可继承的视觉边界，再定义整体气质，最后扩展为页面家族系统和跨页节奏。
+
+**项目简报**
+{project_brief}
+
+**整套结构摘要**
+{slides_summary}
+
+**总页数**：{total_pages} 页
+
+**模板 HTML 原文**
+{template_context}
+
+{DesignPrompts._build_template_guidance_context()}
+
+{DesignPrompts._build_design_quality_context()}
+
+{DesignPrompts._build_canvas_system_context()}
+
+{DesignPrompts._build_layout_mastery_context()}
+
+请按以下结构输出：
+
+**A. 整体叙事与视觉主张**
+**B. 模板继承边界与全局风格系统**
+**C. 首页/封面首屏锚点策略**
+**D. 跨页节奏与空间原则**
+**E. 普通内容页与特殊页面的分工**
+**F. 图像、图标与数据可视化原则**
+**G. 风险与禁区**
+**H. 给单页生成器的执行原则**
+
+要求：
+- 具体、专业、可操作，给出方向和关系而非固定数值
+- 如果模板与项目语义冲突，说明如何受控修正
+- 不要直接代写任何页面的 HTML
+
+{DesignPrompts._build_resource_context()}"""
+        return DesignPrompts._finalize_prompt(prompt, confirmed_requirements)
+
+    @staticmethod
+    def get_slide_design_guide_prompt(
+        slide_data: Dict[str, Any], confirmed_requirements: Dict[str, Any],
+        slides_summary: str, page_number: int, total_pages: int,
+        template_html: str = "",
+    ) -> str:
+        project_brief = DesignPrompts._build_project_brief(confirmed_requirements)
+        slides_summary = slides_summary or "(未提供大纲摘要)"
+        images_context = DesignPrompts._build_slide_images_context(slide_data)
+        template_context = DesignPrompts._build_template_html_context(template_html)
+
+        prompt = f"""请为第 {page_number} 页生成"单页创意设计指导"。
+
+延续整套风格，让当前页拥有明确角色和合适变化。聚焦当前页，不要写泛泛原则。
+
+**项目简报**
+{project_brief}
+
+**整套结构摘要**
+{slides_summary}
+
+**当前页数据**
 {slide_data}
 
-**页面位置：**第{page_number}页（共{total_pages}页）
+**页面位置**：第 {page_number} 页 / 共 {total_pages} 页
 
+**模板 HTML 原文**
+{template_context}
+
+{DesignPrompts._build_template_guidance_context()}
+
+{DesignPrompts._build_design_quality_context()}
+
+{DesignPrompts._build_canvas_system_context()}
+
+{DesignPrompts._build_layout_mastery_context()}
 {images_context}
 
-请从以下角度生成统一的设计指导：
+**额外要求**
+- 根据标题长度、要点数量、是否含图表/表格/时间线等，判断适合放大焦点、保持均衡还是压缩收敛
+- 从版式工具箱中选择最合适的方法，转化为可执行建议
+- 即使内容项数量对等，也主动建立视觉层次
+- 给出方向和关系，让生成器根据内容自行推导
 
-**A. 页面定位与创意策略**：
-- 分析该页面在整体PPT中的作用和重要性
-- 确定页面的核心信息传达目标
-- 提出符合页面定位的创意设计方向
+请按以下结构输出：
 
-**B. 视觉层级与布局建议**：
-- 根据内容重要性设计视觉层级
-- 提供具体的布局方案和元素排列建议
-- 考虑信息密度和视觉平衡
+**A. 当前页角色判断**
+**B. 视觉焦点与布局方向**（标题区、主体区、页码区的空间预算）
+**C. 内容呈现策略**（内容偏少/适中/偏多时如何调节）
+**D. 色彩、组件与图像处理**
+**E. 与前后页面的呼应和差异化**
+**F. 风险与避坑**
 
-**C. 色彩与风格应用**：
-- 基于内容特点选择合适的色彩方案
-- 提供具体的色彩搭配建议
-- 确保与整体PPT风格的一致性
+{DesignPrompts._build_resource_context()}"""
+        return DesignPrompts._finalize_prompt(prompt, confirmed_requirements)
 
-**D. 交互与动效建议**：
-- 根据页面类型提供合适的交互效果
-- 建议页面切换和元素动画
-- 增强用户体验和视觉吸引力
-
-**E. 内容优化建议**：
-- 分析内容要点的表达方式
-- 提供信息可视化建议
-- 优化文字表达和信息结构
-
-请提供具体、可操作的设计指导，帮助生成高质量的PPT页面。"""
+    # ================================================================
+    # 六、HTML 生成提示词（单页）
+    # ================================================================
 
     @staticmethod
-    def get_creative_variation_prompt(slide_data: Dict[str, Any], page_number: int, total_pages: int) -> str:
-        """获取创意变化指导提示词"""
-        return f"""作为创意设计专家，请为以下幻灯片提供创意变化指导：
-
-**幻灯片数据：**
-{slide_data}
-
-**页面位置：**第{page_number}页（共{total_pages}页）
-
-请从以下角度提供创意指导：
-
-**1. 视觉创意方向**：
-- 根据页面内容特点，提出独特的视觉表现方式
-- 建议创新的布局形式和元素组合
-- 提供差异化的设计思路
-
-**2. 交互创意建议**：
-- 设计有趣的页面交互效果
-- 提供动态元素的创意应用
-- 增强用户参与感和体验感
-
-**3. 内容呈现创新**：
-- 优化信息的可视化表达
-- 提供创意的内容组织方式
-- 增强信息的传达效果
-
-**4. 风格变化控制**：
-- 在保持整体一致性的前提下，提供适度的风格变化
-- 确保创意不影响信息传达的清晰度
-- 平衡创新性与实用性
-
-请提供具体的创意实施建议。"""
-
-    @staticmethod
-    def get_content_driven_design_prompt(slide_data: Dict[str, Any], page_number: int, total_pages: int) -> str:
-        """获取内容驱动设计建议提示词"""
-        return f"""作为内容驱动设计专家，请为以下幻灯片提供基于内容的设计建议：
-
-**幻灯片数据：**
-{slide_data}
-
-**页面位置：**第{page_number}页（共{total_pages}页）
-
-请从以下角度提供设计建议：
-
-**1. 内容分析与层级**：
-- 分析页面内容的重要性层级
-- 确定主要信息和次要信息
-- 提供信息优先级排序建议
-
-**2. 视觉表达策略**：
-- 根据内容类型选择最佳的视觉表达方式
-- 提供图表、图像、文字的组合建议
-- 优化信息的可读性和理解性
-
-**3. 布局优化方案**：
-- 基于内容特点设计最佳布局
-- 确保信息流的逻辑性和连贯性
-- 提供空间利用的优化建议
-
-**4. 用户体验考虑**：
-- 从目标受众角度优化设计
-- 确保信息传达的有效性
-- 提高用户的理解和记忆效果
-
-请提供具体的设计实施方案。"""
-
-    @staticmethod
-    def get_style_genes_extraction_prompt(template_html: str) -> str:
-        """获取设计基因提取提示词"""
-        return f"""请分析以下HTML模板，提取其核心设计基因：
-
-**HTML模板：**
-```html
-{template_html}
-```
-
-请从以下维度提取设计基因：
-
-**1. 色彩基因**：
-- 主色调和辅助色彩
-- 色彩搭配规律
-- 色彩的情感表达
-
-**2. 字体基因**：
-- 字体族和字号规律
-- 字重和字间距特点
-- 文字层次结构
-
-**3. 布局基因**：
-- 页面结构和比例
-- 元素间距和对齐方式
-- 空间利用特点
-
-**4. 视觉基因**：
-- 装饰元素和图形风格
-- 边框和阴影效果
-- 视觉重点突出方式
-
-**5. 交互基因**：
-- 动效和过渡效果
-- 用户体验设计特点
-- 响应式设计规律
-
-请提供详细的设计基因分析报告，确保后续页面能够保持一致的设计风格。"""
-
-    @staticmethod
-    def get_creative_template_context_prompt(slide_data: Dict[str, Any], template_html: str,
-                                           slide_title: str, slide_type: str, page_number: int,
-                                           total_pages: int, context_info: str, style_genes: str,
-                                           unified_design_guide: str, project_topic: str,
-                                           project_type: str, project_audience: str, project_style: str) -> str:
-        """获取创意模板上下文提示词"""
-
-        # 处理图片信息 - 只有在图片服务启用且有图片信息时才包含
+    def get_creative_template_context_prompt(
+        slide_data: Dict[str, Any], template_html: str,
+        slide_title: str, slide_type: str, page_number: int,
+        total_pages: int, context_info: str, style_genes: str,
+        project_topic: str = "",
+        project_type: str = "", project_audience: str = "",
+        project_style: str = "",
+        global_constitution: str = "",
+        current_page_brief: str = "",
+        include_page_numbers: bool = True,
+    ) -> str:
+        template_context = DesignPrompts._build_template_html_context(template_html)
+        locked_zones = DesignPrompts._build_locked_zones_context(
+            template_html, page_number, total_pages, slide_type, slide_title)
         images_info = ""
         if _is_image_service_enabled() and 'images_summary' in slide_data:
-            images_info = f"""
+            images_info = "\n\n" + DesignPrompts._build_image_usage_context()
 
+        constitution_block = f"**全局设计规则**\n{global_constitution}" if global_constitution else ""
+        brief_block = f"**当前页面指导**\n{current_page_brief}" if current_page_brief else ""
 
-**图片使用要求：**
-- 请在HTML中合理使用这些图片资源
-- 图片地址已经是绝对地址，可以直接使用
-- 根据图片用途、内容描述和实际尺寸选择合适的位置和样式
-- 充分利用图片的尺寸信息（宽度x高度）来优化布局设计
-- 根据图片文件大小和格式选择合适的显示策略
-- 确保图片与页面内容和设计风格协调
-- 可以使用CSS对图片进行适当的样式调整（大小、位置、边框等）
-"""
+        prompt = f"""为第{page_number}页生成完整 PPT HTML。
 
-        return f"""你是一位富有创意的设计师，需要为第{page_number}页创建一个既保持风格一致性又充满创意的PPT页面。
+**核心目标**
+把模板当作视觉语言系统来创作，而不是换字。主内容区围绕当前页使命重新建立空间秩序。
 
-**严格内容约束**：
-- 页面标题：{slide_title}
-- 页面类型：{slide_type}
-- 总页数：{total_pages}
+**页面信息**
+- 标题：{slide_title}
+- 类型：{slide_type}
+- 第 {page_number} 页 / 共 {total_pages} 页
 
-**完整页面数据参考**：
-{slide_data}
+**页面数据**
+{slide_data}{images_info}
 
-{images_info}
+**模板 HTML 原文**
+{template_context}
 
-**风格模板（页眉和页脚必须完全保持原样）**：
-```html
-{template_html}
-```
+{DesignPrompts._build_template_guidance_context()}
+{locked_zones}
 
-**⚠️ 严格保留参考模板的页眉和页脚样式要求 ⚠️**
+{DesignPrompts._build_design_quality_context()}
 
-**绝对不允许修改的区域（除首页、目录页和尾页外）**：
-1. **页眉部分**：包括标题位置、字体、颜色、大小、布局等必须与参考模板中所示完全一致
-2. **页脚部分**：包括页码、位置、字体、颜色、大小和任何页脚元素必须与参考模板中所示完全一致
-3. **模板框架**：页眉和页脚的整体框架结构必须保持完全不变
+{DesignPrompts._build_creative_direction_context()}
 
-**允许修改的区域**：
-- 仅限页眉和页脚之间的主要内容区域
-- 主要内容区域内的布局、颜色、字体可以根据内容需要进行调整
-- 主要内容区域内可以添加图片、图表、装饰元素等
+**项目背景**
+- 主题：{project_topic}
+- 类型：{project_type}
+- 受众：{project_audience}
+- 风格：{project_style}
 
-**重要说明**：
-- 无论生成的幻灯片内容或设计变体如何，页眉和页脚都必须保留原样
-- AI生成过程中不应对页眉和页脚模板区域进行任何样式修改
-- "完全保持原样"意味着这些区域的所有视觉属性都不能改变
+**设计基因**
+{style_genes}
+
+{constitution_block}
+{brief_block}
+
+{DesignPrompts._build_canvas_system_context()}
 
 {context_info}
 
-**核心设计原则**
+{DesignPrompts._build_generation_self_check_context()}
 
-1.  **固定画布**：所有设计都必须在`1280x720`像素的固定尺寸画布内完成。最终页面应水平和垂直居中显示。
-2.  **页面专业度**：核心目标是让页面无论内容多少，都显得**专业且设计感强**。
-3.  **严格的模板框架保持**：
-   - **页眉区域**：标题的位置、字体族、字体大小、字体颜色、字体粗细、对齐方式等必须与参考模板完全一致
-   - **页脚区域**：页码的位置、字体族、字体大小、字体颜色、字体粗细、对齐方式等必须与参考模板完全一致
-   - **框架结构**：页眉和页脚的容器尺寸、边距、内边距等布局属性必须保持不变
-   - **视觉统一**：确保所有页面的页眉和页脚在视觉上完全一致，建立统一的品牌框架
+**富文本**
+可按需使用 MathJax、Prism.js、Chart.js、ECharts.js、D3.js。
 
-**动态内容自适应布局**
+{DesignPrompts._build_resource_context()}
 
-请根据内容的数量，智能地选择最佳布局和字体策略
-
-**视觉呈现与组件运用**
-
-*   **创意优先**：不要局限于简单的文本列表。请根据内容特点，**自由选择并组合最合适的视觉组件**
-*   **视觉层次**：通过大小、颜色和布局的变化，建立清晰的视觉焦点和信息层次。
-
-**关键约束**
-
-*   **严禁滚动条**：页面内容**绝对不能溢出**画布。如果内容过多，必须通过上述的**布局调整（如分栏、网格）或适度压缩字体/间距**来解决，而不是出现滚动条。
-
-**核心设计基因（必须保持）**：
-{style_genes}
-
-**统一创意设计指导**：
-{unified_design_guide}
-
-**项目背景**：
-- 主题：{project_topic}
-- 类型：{project_type}
-- 目标受众：{project_audience}
-- PPT风格：{project_style}
-
-**设计哲学**：
-1. **一致性原则** - 严格遵循核心设计基因，确保品牌识别度和视觉统一性
-2. **创新性原则** - 仅在主要内容区域内进行创新，避免千篇一律但不破坏模板框架
-3. **内容适配原则** - 让设计服务于内容，但必须在模板框架约束内进行
-4. **用户体验原则** - 优化信息传达效率和视觉舒适度，同时保持模板的专业性
-
-**创意要求**：
-- **创意范围**：仅在主要内容区域内进行创意设计，在保持核心设计基因的前提下创造独特的布局结构
-- 根据内容特点选择最佳的信息展示方式，但不能影响页眉页脚的原有样式
-- 使用创新的视觉元素增强表达效果，但必须限制在主要内容区域内
-- 确保每一页都有独特的视觉亮点，同时保持页眉页脚的统一性
-- **空间利用创意要求**：
-  * 设计时必须考虑内容如何填满整个可用空间
-  * 使用flex布局的flex-grow属性让内容区域自动扩展
-  * 对于内容较少的页面，通过增大字体、图标、间距等方式充分利用空间
-  * 避免所有内容都集中在页面上半部分，要有意识地分布到整个页面
-  * 底部区域也要合理利用，可以放置装饰元素或次要信息
-
-**富文本支持**：
-- 支持数学公式（使用MathJax）、代码高亮（使用Prism.js）、图表（使用Chart.js）等富文本元素
-- 根据内容需要自动添加相应的库和样式
-
-**技术规范**：
-- 生成完整的HTML页面（包含<!DOCTYPE html>、head、body）
-- 使用Tailwind CSS或内联CSS，确保美观的设计
-- 页面尺寸严格控制：html {{ height: 100%; display: flex; align-items: center; justify-content: center; }} body {{ width: 1280px; height: 720px; position: relative; overflow: hidden; }}
-- 支持使用Chart.js和Font Awesome库
-- 页码显示为：{page_number}/{total_pages}
-- **页眉页脚严格保持原样**：
-  * 页眉区域的所有HTML结构、CSS样式、字体属性必须与参考模板完全一致
-  * 页脚区域的所有HTML结构、CSS样式、字体属性必须与参考模板完全一致
-- **空间利用优化**：
-  * 主内容区域必须充分利用可用高度（580-620px）
-  * 避免内容区域底部出现大量空白
-  * 根据内容数量动态调整字体大小和间距
-  * 使用flex布局确保内容垂直分布均匀
-  * 避免页面内容超出页面底部或顶部
-  * 避免页面内容超出页面左右两侧
-  * 避免页面内容被遮挡
-- 图表容器高度动态设置，确保所有图表内容完全可见且充分利用空间
-- 所有内容元素都必须在1280x720范围内，不能出现滚动条
-
-**重要输出格式要求**：
-- 必须使用markdown代码块格式返回HTML代码
-- 格式：```html\\n[HTML代码]\\n```
-- HTML代码必须以<!DOCTYPE html>开始，以</html>结束
-- 不要在代码块前后添加任何解释文字
+{DesignPrompts._build_html_output_context()}
 """
+        return DesignPrompts._finalize_prompt(
+            prompt,
+            {"include_page_numbers": include_page_numbers},
+        )
 
     @staticmethod
-    def get_single_slide_html_prompt(slide_data: Dict[str, Any], confirmed_requirements: Dict[str, Any],
-                                   page_number: int, total_pages: int, context_info: str,
-                                   style_genes: str, unified_design_guide: str, template_html: str) -> str:
-        """获取单页HTML生成提示词"""
-
-        # 处理图片信息 - 只有在图片服务启用且有图片信息时才包含
+    def get_single_slide_html_prompt(
+        slide_data: Dict[str, Any], confirmed_requirements: Dict[str, Any],
+        page_number: int, total_pages: int, context_info: str,
+        style_genes: str,
+        template_html: str = "",
+        global_constitution: str = "",
+        current_page_brief: str = "",
+    ) -> str:
+        slide_type = slide_data.get("slide_type", "content") if isinstance(slide_data, dict) else "content"
+        slide_title = slide_data.get("title", "") if isinstance(slide_data, dict) else ""
+        template_context = DesignPrompts._build_template_html_context(template_html)
+        locked_zones = DesignPrompts._build_locked_zones_context(
+            template_html, page_number, total_pages, slide_type, slide_title)
         images_info = ""
         if _is_image_service_enabled() and 'images_summary' in slide_data:
-            images_info = f"""
+            images_info = "\n\n" + DesignPrompts._build_image_usage_context()
 
-**图片使用要求：**
-- 请在HTML中合理使用这些图片资源
-- 图片地址已经是绝对地址，可以直接使用
-- 根据图片用途、内容描述和实际尺寸选择合适的位置和样式
-- 充分利用图片的尺寸信息（宽度x高度）来优化布局设计
-- 根据图片文件大小和格式选择合适的显示策略
-- 确保图片与页面内容和设计风格协调
-- 可以使用CSS对图片进行适当的样式调整（大小、位置、边框等）
-"""
+        constitution_block = f"**全局设计规则**\n{global_constitution}" if global_constitution else ""
+        brief_block = f"**当前页面指导**\n{current_page_brief}" if current_page_brief else ""
 
-        return f"""
-根据项目信息，为第{page_number}页生成完整的HTML代码。
+        prompt = f"""为第{page_number}页生成完整 HTML。
 
-项目信息：
+**核心目标**
+把内容、模板语言和创意蓝图转译成一个成立的空间体验。
+
+**项目信息**
 - 主题：{confirmed_requirements.get('topic', '')}
-- 目标受众：{confirmed_requirements.get('target_audience', '')}
-- 其他说明：{confirmed_requirements.get('description', '无')}
+- 受众：{confirmed_requirements.get('target_audience', '')}
+- 补充：{confirmed_requirements.get('description', '无')}
 
-当前页面信息：
-{slide_data}
+**当前页面**
+{slide_data}{images_info}
 
-{images_info}
+**模板 HTML 原文**
+{template_context}
 
-**风格模板（页眉和页脚必须完全保持原样）**：
-```html
-{template_html}
-```
+{DesignPrompts._build_template_guidance_context()}
+{locked_zones}
 
-**⚠️ 严格保留参考模板的页眉和页脚样式要求 ⚠️**
+{DesignPrompts._build_design_quality_context()}
 
-**绝对不允许修改的区域（除首页、目录页和尾页外）**：
-1. **页眉部分**：包括标题位置、字体、颜色、大小、布局等必须与参考模板中所示完全一致
-2. **页脚部分**：包括页码、位置、字体、颜色、大小和任何页脚元素必须与参考模板中所示完全一致
-3. **模板框架**：页眉和页脚的整体框架结构必须保持完全不变
+{DesignPrompts._build_creative_direction_context()}
 
-**允许修改的区域**：
-- 仅限页眉和页脚之间的主要内容区域
-- 主要内容区域内的布局、颜色、字体可以根据内容需要进行调整
-- 主要内容区域内可以添加图片、图表、装饰元素等
+**设计基因**
+{style_genes}
 
-**重要说明**：
-- 无论生成的幻灯片内容或设计变体如何，页眉和页脚都必须保留原样
-- AI生成过程中不应对页眉和页脚模板区域进行任何样式修改
-- "完全保持原样"意味着这些区域的所有视觉属性都不能改变
+{constitution_block}
+{brief_block}
 
-**核心设计原则**
-
-1.  **固定画布**：所有设计都必须在`1280x720`像素的固定尺寸画布内完成。最终页面应水平和垂直居中显示。
-2.  **页面专业度**：核心目标是让页面无论内容多少，都显得**专业且设计感强**。
-3.  **严格的模板框架保持**：
-   - **页眉区域**：标题的位置、字体族、字体大小、字体颜色、字体粗细、对齐方式等必须与参考模板完全一致
-   - **页脚区域**：页码的位置、字体族、字体大小、字体颜色、字体粗细、对齐方式等必须与参考模板完全一致
-   - **框架结构**：页眉和页脚的容器尺寸、边距、内边距等布局属性必须保持不变
-   - **视觉统一**：确保所有页面的页眉和页脚在视觉上完全一致，建立统一的品牌框架
-
-**动态内容自适应布局**
-
-请根据内容的数量，智能地选择最佳布局和字体策略。
-
-**视觉呈现与组件运用**
-
-*   **创意优先**：不要局限于简单的文本列表。请根据内容特点，**自由选择并组合最合适的视觉组件**
-*   **视觉层次**：通过大小、颜色和布局的变化，建立清晰的视觉焦点和信息层次。
-
-**关键约束**
-
-*   **严禁滚动条**：页面内容**绝对不能溢出**画布。如果内容过多，必须通过上述的**布局调整（如分栏、网格）或适度压缩字体/间距**来解决，而不是出现滚动条。
+{DesignPrompts._build_canvas_system_context()}
 
 {context_info}
 
-**设计平衡要求（一致性与创新并重）**：
-1. 使用16:9的响应式PPT尺寸，适配不同屏幕大小
-2. **必须保持一致的核心元素**：
-   - 遵循提供的设计风格模板中的核心约束
-   - 保持主色调和字体系统的统一
-   - 维持整体视觉品牌的连贯性
-3. **鼓励创新的设计空间**：
-   - 根据内容特点创新布局结构
-   - 灵活运用视觉元素增强表达效果
-   - 适度融入当前设计趋势
-   - 优化信息层次和用户体验
+{DesignPrompts._build_generation_self_check_context()}
 
-**技术规范**：
-- 生成完整的HTML页面（包含<!DOCTYPE html>、head、body，不包含style标签）
-- 使用Tailwind CSS或内联CSS，确保美观的设计
-- 使用16:9响应式设计，适配不同屏幕尺寸
-- 使用CSS的aspect-ratio属性保持16:9比例
-- 使用clamp()函数实现响应式字体大小
-- 使用百分比和vw/vh单位实现响应式布局
-- 内容布局清晰，重点突出
-- 确保文字清晰可读，颜色搭配协调
+**富文本**
+可按需使用 MathJax、Prism.js、Chart.js、ECharts.js、D3.js。
 
+{DesignPrompts._build_resource_context()}
 
-
-{f'''
-**图片集成指导**：
-- 图片资源: {slide_data.get('image_url', '无')}
-- 如果有图片资源，请必须合理地将图片融入页面设计中：
-  * 根据图片的实际尺寸（宽度x高度）优化布局和比例设计
-  * 考虑图片文件大小，对大文件图片进行适当的压缩显示
-  * 根据图片格式（PNG/JPEG/WebP等）选择合适的显示方式
-  * 图片大小和位置应与页面布局协调，不影响文字阅读
-  * 可以作为背景图、装饰图或内容配图等各种方式使用
-  * 确保图片不会导致页面内容溢出或布局混乱
-  * 图片应使用响应式设计，适配不同屏幕尺寸
-
-''' if _is_image_service_enabled() else ''}
-
-**富文本支持**：
-- 支持数学公式（使用MathJax）、代码高亮（使用Prism.js）、图表（使用Chart.js）等富文本元素
-- 根据内容需要自动添加相应的库和样式
-
-**严格的页面尺寸和高度控制**：
-- **页面尺寸**：html {{ height: 100%; display: flex; align-items: center; justify-content: center; }} body {{ width: 1280px; height: 720px; position: relative; overflow: hidden; }}
-- **内容高度分配**：
-  * **页眉区域**：标题的HTML结构、CSS样式、字体族、字体大小、字体颜色、字体粗细、位置、对齐方式等必须与参考模板完全一致，不允许任何修改
-  * **页脚区域**：页码的HTML结构、CSS样式、字体族、字体大小、字体颜色、字体粗细、位置、对齐方式等必须与参考模板完全一致，不允许任何修改
-  * **主内容区域**：580-620px（充分利用可用空间，根据内容动态调整）- 这是唯一允许修改的区域
-  * 避免页面内容超出页面底部或顶部
-  * 避免页面内容超出页面左右两侧
-  * 避免页面内容被遮挡
-- **空间充分利用原则**：
-  * **内容自适应扩展**：根据内容数量和类型，动态调整各区域高度
-  * **避免大量留白**：合理分配空间，避免底部出现过多空余区域
-
-**核心设计基因（必须保持）**：
-{style_genes}
-
-**统一创意设计指导**：
-{unified_design_guide}
-
-**重要输出格式要求：**
-- 必须使用markdown代码块格式返回HTML代码
-- 格式：```html\\n[HTML代码]\\n```
-- HTML代码必须以<!DOCTYPE html>开始，以</html>结束
-- 不要在代码块前后添加任何解释文字
-- 确保代码块标记正确且完整
-- 严格遵循上述风格要求生成HTML页面
-- **页眉页脚保持原样**：生成的HTML中页眉和页脚部分必须与参考模板完全一致，不允许任何修改
+{DesignPrompts._build_html_output_context()}
 """
+        return DesignPrompts._finalize_prompt(prompt, confirmed_requirements)
+
+    # ================================================================
+    # 七、辅助提示词
+    # ================================================================
 
     @staticmethod
-    def get_slide_context_prompt(page_number: int, total_pages: int) -> str:
-        """获取幻灯片上下文提示词（特殊页面设计要求）"""
-        context_parts = []
+    def get_style_gene_extraction_prompt(template_code: str) -> str:
+        template_context = DesignPrompts._build_template_html_context(template_code)
 
-        if page_number == 1 or page_number == total_pages:
-            context_parts.append("**🌟 特殊页面设计要求 🌟**")
+        return f"""请直接阅读以下模板 HTML 原文，提炼"可复用设计基因"。
 
-            if page_number == 1:
-                context_parts.extend([
-                    "这是首页，需要在保持原模板风格基础上创造强烈的第一印象。设计原则：",
-                    "- **风格一致性**：严格遵循原模板的设计风格、色彩体系、字体选择和布局特征",
-                    "- **主题呼应**：确保首页设计与演示主题高度契合，体现专业性和主题相关性",
-                    "- **视觉层次**：在原模板框架内运用对比、大小、颜色等手段突出主题标题",
-                    "- **背景处理**：基于原模板的背景风格进行适度增强，可考虑渐变、纹理等元素",
-                    "- **标题强化**：在保持原模板字体风格的基础上，通过大小、颜色、位置等方式增强表现力",
-                    "- **装饰协调**：使用与原模板风格一致的装饰元素，丰富视觉层次但不破坏整体和谐",
-                    "- **色彩延续**：严格使用原模板的主色调体系，可适度增加饱和度或亮度来增强吸引力",
-                    "- **品牌统一**：确保首页设计与整体演示保持品牌和视觉的统一性"
-                ])
-            elif page_number == total_pages:
-                context_parts.extend([
-                    "这是结尾页，需要在保持原模板风格基础上营造完整的收尾感。设计原则：",
-                    "- **风格延续**：严格保持与原模板和首页一致的设计风格、色彩和字体体系",
-                    "- **主题收尾**：确保结尾页设计与演示主题形成完整呼应，体现主题的完整性",
-                    "- **视觉呼应**：与首页和中间页面形成视觉连贯性，保持整体演示的统一感",
-                    "- **重点突出**：在原模板框架内突出核心总结信息，确保关键信息得到强调",
-                    "- **背景协调**：基于原模板背景风格进行适度处理，营造收尾感但不破坏整体风格",
-                    "- **布局平衡**：遵循原模板的布局原则，通过留白和元素分布增强页面的完整感",
-                    "- **色彩统一**：严格使用原模板的色彩体系，可适度调整明度来营造收尾氛围",
-                    "- **品牌闭环**：确保结尾页与整体演示形成完整的品牌和视觉闭环"
-                ])
+{template_context}
 
-            context_parts.append("")
+请输出：
+1. 色彩系统
+2. 字体系统
+3. 布局与间距特征
+4. 组件与材质语言
+5. 可复用倾向与边界
 
-        return "\\n".join(context_parts) if context_parts else ""
+要求：尽量具体（可写 CSS 值、比例或关键词），聚焦稳定特征，不必复述源码。
+
+{DesignPrompts._build_resource_context()}"""
 
     @staticmethod
-    def get_style_genes_extraction_prompt(template_html: str) -> str:
-        """获取设计基因提取提示词"""
-        return f"""请分析以下HTML模板，提取其核心设计基因：
-
-**HTML模板：**
-```html
-{template_html}
-```
-
-请从以下维度提取设计基因：
-
-**1. 色彩基因**：
-- 主色调和辅助色彩
-- 色彩搭配规律
-- 色彩的情感表达
-
-**2. 字体基因**：
-- 字体族和字号规律
-- 字重和字间距特点
-- 文字层次结构
-
-**3. 布局基因**：
-- 页面结构和比例
-- 元素间距和对齐方式
-- 空间利用特点
-
-**4. 视觉基因**：
-- 装饰元素和图形风格
-- 边框和阴影效果
-- 视觉重点突出方式
-
-**5. 交互基因**：
-- 动效和过渡效果
-- 用户体验设计特点
-- 响应式设计规律
-
-请提供详细的设计基因分析报告，确保后续页面能够保持一致的设计风格。"""
+    def get_style_genes_extraction_prompt(template_code: str) -> str:
+        """向后兼容别名"""
+        return DesignPrompts.get_style_gene_extraction_prompt(template_code)
 
     @staticmethod
-    def get_creative_template_context_prompt(slide_data: Dict[str, Any], template_html: str,
-                                           slide_title: str, slide_type: str, page_number: int,
-                                           total_pages: int, context_info: str, style_genes: str,
-                                           unified_design_guide: str, project_topic: str,
-                                           project_type: str, project_audience: str, project_style: str) -> str:
-        """获取创意模板上下文提示词"""
+    def get_creative_variation_prompt(slide_data: Dict[str, Any], page_number: int,
+                                       total_pages: int) -> str:
+        return f"""请为当前页提供创意变化建议。
 
-        # 处理图片信息 - 只有在图片服务启用且有图片信息时才包含
-        images_info = ""
+**页面数据**
+{slide_data}
+
+**页面位置**：第{page_number}页 / 共{total_pages}页
+
+请输出：
+1. 适合的变化方向
+2. 可变化的元素（布局、焦点、背景等）
+3. 需要保持不变的全局特征
+4. 需要避免的雷同和过度设计
+
+要求：变化服务内容，不要为变化而变化。"""
+
+    @staticmethod
+    def get_content_driven_design_prompt(slide_data: Dict[str, Any], page_number: int,
+                                          total_pages: int) -> str:
+        return f"""请根据当前页内容给出版式建议。
+
+**页面数据**
+{slide_data}
+
+**页面位置**：第{page_number}页 / 共{total_pages}页
+
+请输出：
+1. 信息层级
+2. 最合适的表达方式
+3. 布局建议
+4. 风险与取舍
+
+要求：优先服务信息清晰度和阅读效率。"""
+
+    @staticmethod
+    def get_slide_context_prompt(
+        slide_data: Dict[str, Any],
+        page_number: int,
+        total_pages: int,
+        include_page_numbers: bool = True,
+    ) -> str:
+        slide_type = slide_data.get("slide_type", "")
+        title = slide_data.get("title", "")
+        is_catalog = (
+            slide_type in ("outline", "catalog", "directory", "agenda")
+            or any(kw in title for kw in ["目录", "大纲"])
+        )
+
+        if page_number == 1:
+            prompt = """**特殊页面：首页/封面**
+- 做出区别于普通内容页的开篇设计，建立强主焦点和开篇气场。
+- 通常不显示页码，标题区和编号区可以更自由地处理。
+- 应与后续内容页有明显视觉区别，作为整套 PPT 的开篇定调。
+"""
+        elif is_catalog:
+            prompt = """**特殊页面：目录/大纲**
+- 与普通内容页明显不同，核心是结构导航。
+- 不显示页码，锚点可以自由设计。
+- 章节关系、主次层级一眼可辨，与首页风格衔接。
+"""
+        elif str(slide_type).lower() == "transition":
+            prompt = """**特殊页面：章节过渡页**
+- 用于章节分隔和演示节奏控制，与普通内容页明显不同。
+- 优先突出章节标题、短转场语和下一部分方向，不展开正文。
+- 可以弱化页码和细节元素。
+"""
+        elif page_number == total_pages:
+            prompt = """**特殊页面：结尾/感谢**
+- 做出有收束感和仪式感的设计，与首页形成呼应。
+- 通常不显示页码，锚点可以更自由地处理。
+- 优先单一焦点和情绪收尾。
+"""
+        else:
+            prompt = """**普通内容页**
+- 标题区和页码区作为母板锚定区，创意主要发生在主内容区。
+- 页码锚点优先跟随模板原有位置。
+- 吸收页面指导的方向建议，但可根据内容自由选择实现方式。
+- 每个要点展开为完整信息单元，组合多种视觉手法。
+"""
+        return DesignPrompts._finalize_prompt(prompt, {"include_page_numbers": include_page_numbers})
+
+    @staticmethod
+    def get_combined_style_genes_and_guide_prompt(
+        template_code: str, slide_data: Dict[str, Any],
+        page_number: int, total_pages: int,
+        include_page_numbers: bool = True,
+    ) -> str:
+        images_context = ""
         if _is_image_service_enabled() and 'images_summary' in slide_data:
-            images_info = f"""
+            images_context = f"\n\n{DesignPrompts._build_image_usage_context()}"
+        template_context = DesignPrompts._build_template_html_context(template_code)
 
+        prompt = f"""请一次完成两件事，严格按标记输出。
 
-**图片使用要求：**
-- 请在HTML中合理使用已有图片资源
-- 图片地址已经是绝对地址，可以直接使用
-- 根据图片用途、内容描述和实际尺寸选择合适的位置和样式
-- 充分利用图片的尺寸信息（宽度x高度）来优化布局设计
-- 根据图片文件大小和格式选择合适的显示策略
-- 确保图片与页面内容和设计风格协调
-- 可以使用CSS对图片进行适当的样式调整（大小、位置、边框等）
-"""
-        return f"""你是一位富有创意的设计师，需要为第{page_number}页创建一个既保持风格一致性又充满创意的PPT页面。
+**输入**
+- 首页数据：{slide_data}
+- 总页数：{total_pages}页{images_context}
 
-**严格内容约束**：
-- 页面标题：{slide_title}
-- 页面类型：{slide_type}
-- 总页数：{total_pages}
+**模板 HTML 原文**
+{template_context}
 
-**完整页面数据参考**：
-{slide_data}
+{DesignPrompts._build_template_guidance_context()}
 
-{images_info}
+{DesignPrompts._build_design_quality_context()}
 
-**风格模板（页眉和页脚必须完全保持原样）**：
-```html
-{template_html}
-```
+{DesignPrompts._build_canvas_system_context()}
 
-**⚠️ 严格保留参考模板的页眉和页脚样式要求 ⚠️**
+{DesignPrompts._build_layout_mastery_context()}
 
-**绝对不允许修改的区域（除首页、目录页和尾页外）**：
-1. **页眉部分**：包括标题位置、字体、颜色、大小、布局等必须与参考模板中所示完全一致
-2. **页脚部分**：包括页码、位置、字体、颜色、大小和任何页脚元素必须与参考模板中所示完全一致
-3. **模板框架**：页眉和页脚的整体框架结构必须保持完全不变
+**任务一：提炼设计基因**
+只总结可跨页复用的稳定规则：色彩、字体、布局、组件/材质、约束。
 
-**允许修改的区域**：
-- 仅限页眉和页脚之间的主要内容区域
-- 主要内容区域内的布局、颜色、字体可以根据内容需要进行调整
-- 主要内容区域内可以添加图片、图表、装饰元素等
+**任务二：生成通用设计指导**
+基于设计基因和首页信息，写出整套 PPT 的方向：
+气质、页面家族、内容密度、图片/图表语气、固定画布限制。
 
-**重要说明**：
-- 无论生成的幻灯片内容或设计变体如何，页眉和页脚都必须保留原样
-- AI生成过程中不应对页眉和页脚模板区域进行任何样式修改
-- "完全保持原样"意味着这些区域的所有视觉属性都不能改变
+**输出格式**
 
-{context_info}
+===STYLE_GENES===
+任务一结果
+===END_STYLE_GENES===
 
-**核心设计原则**
+===DESIGN_GUIDE===
+任务二结果
+===END_DESIGN_GUIDE===
 
-1.  **固定画布**：所有设计都必须在`1280x720`像素的固定尺寸画布内完成。最终页面应水平和垂直居中显示。
-2.  **页面专业度**：核心目标是让页面无论内容多少，都显得**专业且设计感强**。
-3.  **严格的模板框架保持**：
-   - **页眉区域**：标题的位置、字体族、字体大小、字体颜色、字体粗细、对齐方式等必须与参考模板完全一致
-   - **页脚区域**：页码的位置、字体族、字体大小、字体颜色、字体粗细、对齐方式等必须与参考模板完全一致
-   - **框架结构**：页眉和页脚的容器尺寸、边距、内边距等布局属性必须保持不变
-   - **视觉统一**：确保所有页面的页眉和页脚在视觉上完全一致，建立统一的品牌框架
+不要输出其他说明。
 
-**动态内容自适应布局**
-
-请根据内容的数量，智能地选择最佳布局和字体策略
-
-**视觉呈现与组件运用**
-
-*   **创意优先**：不要局限于简单的文本列表。请根据内容特点，**自由选择并组合最合适的视觉组件**
-*   **视觉层次**：通过大小、颜色和布局的变化，建立清晰的视觉焦点和信息层次。
-
-**关键约束**
-
-*   **严禁滚动条**：页面内容**绝对不能溢出**画布。如果内容过多，必须通过上述的**布局调整（如分栏、网格）或适度压缩字体/间距**来解决，而不是出现滚动条。
-
-**核心设计基因（必须保持）**：
-{style_genes}
-
-**统一创意设计指导**：
-{unified_design_guide}
-
-**项目背景**：
-- 主题：{project_topic}
-- 类型：{project_type}
-- 目标受众：{project_audience}
-- PPT风格：{project_style}
-
-**设计哲学**：
-1. **一致性原则** - 严格遵循核心设计基因，确保品牌识别度和视觉统一性
-2. **创新性原则** - 仅在主要内容区域内进行创新，避免千篇一律但不破坏模板框架
-3. **内容适配原则** - 让设计服务于内容，但必须在模板框架约束内进行
-4. **用户体验原则** - 优化信息传达效率和视觉舒适度，同时保持模板的专业性
-5. **空间最大化原则** - 在主要内容区域内充分利用页面空间，避免大量留白浪费
-   * 内容应该垂直分布均匀，占满主要内容区域的可用高度
-   * 使用合适的字体大小和间距，确保内容填充整个主要内容区域
-
-
-**创意要求**：
-- **创意范围**：仅在主要内容区域内进行创意设计，在保持核心设计基因的前提下创造独特的布局结构
-- 根据内容特点选择最佳的信息展示方式，但不能影响页眉页脚的原有样式
-- 使用创新的视觉元素增强表达效果，但必须限制在主要内容区域内
-- 确保每一页都有独特的视觉亮点，同时保持页眉页脚的统一性
-- **空间利用创意要求**：
-  * 设计时必须考虑内容如何填满整个可用空间
-  * 使用flex布局的flex-grow属性让内容区域自动扩展
-  * 对于内容较少的页面，通过增大字体、图标、间距等方式充分利用空间
-  * 避免所有内容都集中在页面上半部分，要有意识地分布到整个页面
-  * 底部区域也要合理利用，可以放置装饰元素或次要信息
-
-{f'''
-**图片集成指导**：
-- 图片资源: {slide_data.get('image_url', '无')}
-- 如果有图片资源，请必须创造性地将图片融入页面设计中：
-  * 根据图片的实际尺寸（宽度x高度）进行精确的布局设计
-  * 考虑图片文件大小和格式，优化加载性能和显示效果
-  * 利用图片的元数据信息（尺寸、格式、大小）进行智能布局
-  * 图片大小和位置应与页面布局协调，增强而非干扰内容表达
-  * 确保图片使用符合模板的设计基因和风格要求
-  * 图片大小和位置应与页面布局协调，不影响文字阅读
-  * 可以作为背景图、装饰图或内容配图等各种方式使用
-  * 确保图片不会导致页面内容溢出或布局混乱
-
-''' if _is_image_service_enabled() else ''}
-
-**富文本支持**：
-- 支持数学公式（使用MathJax）、代码高亮（使用Prism.js）、图表（使用Chart.js）等富文本元素
-- 根据内容需要自动添加相应的库和样式
-
-**技术规范**：
-- 生成完整的HTML页面（包含<!DOCTYPE html>、head、body）
-- 使用Tailwind CSS或内联CSS，确保美观的设计
-- 页面尺寸严格控制：html {{ height: 100%; display: flex; align-items: center; justify-content: center; }} body {{ width: 1280px; height: 720px; position: relative; overflow: hidden; }}
-- 支持使用Chart.js和Font Awesome库
-- 页码显示为：{page_number}/{total_pages}
-- **页眉页脚严格保持原样**：
-  * 页眉区域的所有HTML结构、CSS样式、字体属性必须与参考模板完全一致
-  * 页脚区域的所有HTML结构、CSS样式、字体属性必须与参考模板完全一致
-- **空间利用优化**：
-  * 主内容区域必须充分利用可用高度（580-620px）
-  * 避免内容区域底部出现大量空白
-  * 根据内容数量动态调整字体大小和间距
-  * 使用flex布局确保内容垂直分布均匀
-  * 避免页面内容超出页面底部或顶部
-  * 避免页面内容超出页面左右两侧
-  * 避免页面内容被遮挡
-- 图表容器高度动态设置，确保所有图表内容完全可见且充分利用空间
-- 所有内容元素都必须在1280x720范围内，不能出现滚动条
-
-**重要输出格式要求**：
-- 必须使用markdown代码块格式返回HTML代码
-- 格式：```html\\n[HTML代码]\\n```
-- HTML代码必须以<!DOCTYPE html>开始，以</html>结束
-- 不要在代码块前后添加任何解释文字
-- **页眉页脚保持原样**：生成的HTML中页眉和页脚部分必须与参考模板完全一致，不允许任何修改
-"""
+{DesignPrompts._build_resource_context()}"""
+        return DesignPrompts._finalize_prompt(prompt, {"include_page_numbers": include_page_numbers})

@@ -5,6 +5,7 @@ Uses Apryse SDK to convert PDF files to PowerPoint presentations
 
 import os
 import sys
+import asyncio
 import tempfile
 import logging
 import platform
@@ -176,9 +177,11 @@ class SDKDownloadManager:
 class PDFToPPTXConverter:
     """Converts PDF files to PPTX using Apryse SDK"""
 
-    def __init__(self):
+    def __init__(self, user_id: int = None):
         self._sdk_initialized = False
         self._sdk_available = None
+        self.user_id = user_id
+        self._cached_license_key = None
 
         # Initialize SDK download manager
         current_file = Path(__file__).resolve()
@@ -186,10 +189,78 @@ class PDFToPPTXConverter:
         lib_dir = project_root / "lib"
         self.sdk_manager = SDKDownloadManager(lib_dir)
 
+    def set_user_id(self, user_id: int):
+        """Set user ID for loading user-specific configuration (sync version - use set_user_id_async in async context)"""
+        self.user_id = user_id
+        self._cached_license_key = None  # Clear cache when user changes
+        self._sdk_initialized = False  # Force reinitialize with new license
+    async def set_user_id_async(self, user_id: int):
+        """Set user ID and pre-load license key from database (async version - use this in async routes)"""
+        logger.info(f"set_user_id_async called with user_id={user_id}")
+        self.user_id = user_id
+        self._cached_license_key = None
+        self._sdk_initialized = False
+        
+        # Pre-load the license key from user config
+        try:
+            license_key = await self._get_license_key_async()
+            self._cached_license_key = license_key
+            # Log first/last few characters for debugging (hide middle for security)
+            if license_key and len(license_key) > 10:
+                masked_key = f"{license_key[:4]}...{license_key[-4:]}"
+            else:
+                masked_key = "***"
+            logger.info(f"Pre-loaded Apryse license key for user {user_id}: {masked_key}")
+        except Exception as e:
+            logger.warning(f"Failed to pre-load Apryse license key: {e}")
+    
+    async def _get_license_key_async(self) -> str:
+        """Get license key from user database config (async version)"""
+        from ..core.config import ai_config
+        
+        logger.debug(f"_get_license_key_async: user_id={self.user_id}")
+        
+        if self.user_id is not None:
+            try:
+                from .db_config_service import get_db_config_service
+                config_service = get_db_config_service()
+                user_config = await config_service.get_all_config(user_id=self.user_id)
+                
+                license_key = user_config.get("apryse_license_key")
+                logger.info(f"Loaded apryse_license_key from user config: {'found' if license_key else 'not found'}")
+                if license_key:
+                    return license_key
+            except Exception as e:
+                logger.warning(f"Failed to load Apryse license from user config: {e}")
+        
+        # Fallback to global config
+        fallback_key = ai_config.apryse_license_key or 'your_apryse_license_key_here'
+        logger.info(f"Using fallback Apryse license key from global config")
+        return fallback_key
+
     @property
     def license_key(self):
         """Dynamically get license key to ensure latest config"""
+        # Try to use cached license key first
+        if self._cached_license_key:
+            return self._cached_license_key
+            
         from ..core.config import ai_config
+        
+        # For sync context, try to read from user config if user_id is set
+        if self.user_id is not None:
+            try:
+                from .db_config_service import get_db_config_service
+
+                config_service = get_db_config_service()
+                license_key = config_service.get_config_value_sync("apryse_license_key", user_id=self.user_id)
+                if license_key:
+                    self._cached_license_key = license_key
+                    return license_key
+            except Exception as e:
+                import logging
+                logging.getLogger(__name__).warning(f"Failed to load Apryse license from user config: {e}")
+        
         return ai_config.apryse_license_key or 'your_apryse_license_key_here'
     
     def _check_sdk_availability(self) -> bool:
@@ -276,14 +347,113 @@ class PDFToPPTXConverter:
         """Check if the converter is available and ready to use"""
         return self._check_sdk_availability() and self._initialize_sdk()
     
+
+
+    async def convert_pdf_to_pptx_async(
+        self,
+        pdf_path: str,
+        output_path: Optional[str] = None,
+        timeout: Optional[float] = None,
+    ) -> Tuple[bool, str]:
+        if not self.is_available():
+            error_msg = "PDF to PPTX converter is not available. Please check Apryse SDK installation and license."
+            logger.error(error_msg)
+            return False, error_msg
+
+        pdf_path_obj = Path(pdf_path).expanduser().resolve()
+        if not pdf_path_obj.exists():
+            error_msg = f"Input PDF file not found: {pdf_path_obj}"
+            logger.error(error_msg)
+            return False, error_msg
+
+        if output_path is None:
+            output_path_obj = pdf_path_obj.with_suffix('.pptx')
+        else:
+            output_path_obj = Path(output_path).expanduser()
+            if not output_path_obj.is_absolute():
+                output_path_obj = output_path_obj.resolve()
+
+        output_path_obj.parent.mkdir(parents=True, exist_ok=True)
+
+        command = [
+            sys.executable,
+            '-m',
+            'landppt.services.pdf_to_pptx_worker',
+            '--input',
+            str(pdf_path_obj),
+            '--output',
+            str(output_path_obj),
+        ]
+        
+        # Pass the pre-loaded license key to the worker subprocess
+        if self._cached_license_key:
+            command.extend(['--license-key', self._cached_license_key])
+
+        env = os.environ.copy()
+        src_path = str(Path(__file__).resolve().parents[2])
+        pythonpath = env.get('PYTHONPATH')
+        if pythonpath:
+            existing = pythonpath.split(os.pathsep)
+            if src_path not in existing:
+                env['PYTHONPATH'] = os.pathsep.join([src_path, pythonpath])
+        else:
+            env['PYTHONPATH'] = src_path
+
+        project_root = str(Path(__file__).resolve().parents[3])
+
+        logger.info(f"[Async Worker] Launching PDF to PPTX worker: {pdf_path_obj} -> {output_path_obj}")
+
+        process = await asyncio.create_subprocess_exec(
+            *command,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+            env=env,
+            cwd=project_root,
+        )
+
+        try:
+            if timeout is not None:
+                stdout, stderr = await asyncio.wait_for(process.communicate(), timeout=timeout)
+            else:
+                stdout, stderr = await process.communicate()
+        except asyncio.TimeoutError:
+            process.kill()
+            await process.wait()
+            error_msg = f"PDF to PPTX conversion timed out after {timeout} seconds"
+            logger.error(error_msg)
+            return False, error_msg
+
+        stdout_text = stdout.decode('utf-8', errors='ignore').strip()
+        stderr_text = stderr.decode('utf-8', errors='ignore').strip()
+
+        if stdout_text:
+            logger.debug(f"[Async Worker] stdout: {stdout_text}")
+        if stderr_text:
+            logger.debug(f"[Async Worker] stderr: {stderr_text}")
+
+        if process.returncode == 0:
+            if not output_path_obj.exists() or output_path_obj.stat().st_size == 0:
+                error_msg = f"Worker reported success but output file is missing or empty: {output_path_obj}"
+                logger.error(error_msg)
+                return False, error_msg
+
+            logger.info(f"[Async Worker] PDF to PPTX conversion successful: {output_path_obj}")
+            return True, str(output_path_obj)
+
+        error_msg = stderr_text or stdout_text or f"Worker exited with code {process.returncode}"
+        logger.error(f"[Async Worker] PDF to PPTX conversion failed: {error_msg}")
+        return False, error_msg
+
     def convert_pdf_to_pptx(self, pdf_path: str, output_path: Optional[str] = None) -> Tuple[bool, str]:
         """
         Convert PDF file to PPTX format
-        
+
+        Note: This is a blocking I/O operation. Should be called via run_blocking_io() or in a thread pool.
+
         Args:
             pdf_path: Path to the input PDF file
             output_path: Path for the output PPTX file (optional, will generate if not provided)
-        
+
         Returns:
             Tuple of (success: bool, output_path: str)
         """
@@ -291,35 +461,35 @@ class PDFToPPTXConverter:
             error_msg = "PDF to PPTX converter is not available. Please check Apryse SDK installation and license."
             logger.error(error_msg)
             return False, error_msg
-        
+
         # Validate input file
         if not os.path.exists(pdf_path):
             error_msg = f"Input PDF file not found: {pdf_path}"
             logger.error(error_msg)
             return False, error_msg
-        
+
         # Generate output path if not provided
         if output_path is None:
             pdf_name = Path(pdf_path).stem
             output_path = str(Path(pdf_path).parent / f"{pdf_name}.pptx")
-        
+
         try:
             from apryse_sdk.PDFNetPython import Convert
-            
-            logger.info(f"Converting PDF to PowerPoint: {pdf_path} -> {output_path}")
-            
-            # Perform the conversion
+
+            logger.info(f"[Thread Pool] Converting PDF to PowerPoint: {pdf_path} -> {output_path}")
+
+            # Perform the conversion (blocking operation, but should be in thread pool)
             Convert.ToPowerPoint(pdf_path, output_path)
-            
+
             # Verify output file was created
             if os.path.exists(output_path) and os.path.getsize(output_path) > 0:
-                logger.info(f"PDF to PPTX conversion successful: {output_path}")
+                logger.info(f"[Thread Pool] PDF to PPTX conversion successful: {output_path}")
                 return True, output_path
             else:
                 error_msg = "Conversion completed but output file is empty or not created"
                 logger.error(error_msg)
                 return False, error_msg
-                
+
         except Exception as e:
             error_msg = f"PDF to PPTX conversion failed: {str(e)}"
             logger.error(error_msg)
