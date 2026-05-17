@@ -80,6 +80,7 @@ class PPTScenario(BaseModel):
     icon: str
     template_config: Dict[str, Any]
 
+
 class PPTGenerationRequest(BaseModel):
     scenario: str = Field(..., description="PPT scenario type")
     topic: str = Field(..., description="PPT topic/theme")
@@ -87,22 +88,28 @@ class PPTGenerationRequest(BaseModel):
     network_mode: bool = Field(False, description="Whether to use network mode for enhanced generation")
     language: str = Field("zh", description="Language for the PPT content")
     uploaded_content: Optional[str] = Field(None, description="Content from uploaded files")
+    # User ownership
+    user_id: Optional[int] = Field(None, description="User ID for project ownership")
     # 目标受众和风格相关参数
     target_audience: Optional[str] = Field(None, description="Target audience for the PPT")
     ppt_style: str = Field("general", description="PPT style: 'general', 'conference', 'custom'")
     custom_style_prompt: Optional[str] = Field(None, description="Custom style prompt")
+    include_transition_pages: bool = Field(False, description="Whether to add transition slides between major sections")
     description: Optional[str] = Field(None, description="Additional description or requirements")
     # 文件生成相关参数
     use_file_content: bool = Field(False, description="Whether to use uploaded file content for generation")
     file_processing_mode: str = Field("markitdown", description="File processing mode: 'markitdown' or 'magic_pdf'")
     content_analysis_depth: str = Field("standard", description="Content analysis depth: 'fast', 'standard', 'deep'")
 
+
 class PPTOutline(BaseModel):
     title: str
     slides: List[Dict[str, Any]]
     metadata: Dict[str, Any]
 
+
 class PPTGenerationResponse(BaseModel):
+
     task_id: str
     status: str
     outline: Optional[PPTOutline] = None
@@ -114,7 +121,7 @@ class TodoStage(BaseModel):
     id: str
     name: str
     description: str
-    status: Literal["pending", "running", "completed", "failed"] = "pending"
+    status: Literal["pending", "running", "completed", "failed", "cancelled"] = "pending"
     progress: float = 0.0
     subtasks: List[str] = []
     result: Optional[Dict[str, Any]] = None
@@ -157,7 +164,7 @@ class ProjectListResponse(BaseModel):
 
 # Enhanced Slide Models
 class SlideContent(BaseModel):
-    type: Literal["title", "content", "image", "chart", "list", "thankyou", "agenda", "section", "conclusion"]
+    type: Literal["title", "content", "image", "chart", "list", "thankyou", "agenda", "section", "transition", "conclusion"]
     title: str
     subtitle: Optional[str] = None
     content: Optional[str] = None
@@ -198,6 +205,7 @@ class FileOutlineGenerationRequest(BaseModel):
     fixed_pages: Optional[int] = Field(10, description="Fixed page count")
     ppt_style: str = Field("general", description="PPT style: 'general', 'conference', 'custom'")
     custom_style_prompt: Optional[str] = Field(None, description="Custom style prompt")
+    include_transition_pages: bool = Field(False, description="Whether to add transition slides between major sections")
     file_processing_mode: str = Field("markitdown", description="File processing mode")
     content_analysis_depth: str = Field("standard", description="Content analysis depth")
 
@@ -236,6 +244,7 @@ class GlobalMasterTemplateUpdate(BaseModel):
 class GlobalMasterTemplateResponse(BaseModel):
     """Response model for global master template"""
     id: int
+    user_id: Optional[int] = None
     template_name: str
     description: str
     preview_image: Optional[str] = None
@@ -262,20 +271,34 @@ class ReferenceImageData(BaseModel):
     type: str = Field(..., description="MIME type")
 
 
+class ReferencePptxData(BaseModel):
+    """Reference PPTX data for template extraction"""
+    filename: str = Field(..., description="PPTX filename")
+    data: str = Field(..., description="Base64 encoded PPTX data (raw base64 or data URL)")
+    size: int = Field(..., description="File size in bytes")
+    type: str = Field("application/vnd.openxmlformats-officedocument.presentationml.presentation", description="MIME type")
+
+
 class GlobalMasterTemplateGenerateRequest(BaseModel):
     """Request model for AI-generated global master template"""
     prompt: str = Field(..., description="AI generation prompt")
     template_name: str = Field(..., description="Template name (must be unique)")
     description: Optional[str] = Field("", description="Template description")
     tags: Optional[List[str]] = Field([], description="Template tags")
-    generation_mode: str = Field("text_only", description="Generation mode: text_only, reference_style, exact_replica")
-    reference_image: Optional[ReferenceImageData] = Field(None, description="Reference image for multimodal generation")
+    generation_mode: str = Field("text_only", description="Generation mode: text_only, reference_style, exact_replica, pptx_extract")
+    reference_image: Optional[ReferenceImageData] = Field(None, description="Reference image for multimodal generation (single, legacy)")
+    reference_images: Optional[List[ReferenceImageData]] = Field(None, description="Multiple reference images (cover, title, TOC, transition, ending, etc.)")
+    reference_pptx: Optional[ReferencePptxData] = Field(None, description="Reference PPTX for template extraction")
 
 
 class TemplateSelectionRequest(BaseModel):
     """Request model for template selection during PPT generation"""
     project_id: str = Field(..., description="Project ID")
     selected_template_id: Optional[int] = Field(None, description="Selected template ID (None for default)")
+    template_mode: Optional[Literal["global", "default", "free"]] = Field(
+        None,
+        description="Template mode: global (selected template), default (system default), free (AI decides)"
+    )
 
 
 class TemplateSelectionResponse(BaseModel):

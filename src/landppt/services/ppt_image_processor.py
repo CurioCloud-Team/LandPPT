@@ -10,12 +10,18 @@ import aiohttp
 import json
 import asyncio
 from pathlib import Path
+import re
+
+from ..ai import get_role_provider
+from ..core.config import ai_config
 
 from .models.slide_image_info import (
     SlideImageInfo, SlideImagesCollection, SlideImageRequirements,
     ImageRequirement, ImageSource, ImagePurpose
 )
 from .image.models import ImageSourceType
+from .prompt_asset_service import strip_base64_image_payloads_for_prompt
+from .prompts.system_prompts import SystemPrompts
 
 logger = logging.getLogger(__name__)
 
@@ -23,13 +29,39 @@ logger = logging.getLogger(__name__)
 class PPTImageProcessor:
     """PPT图片处理器"""
     
-    def __init__(self, image_service=None, ai_provider=None):
+    def __init__(self, image_service=None, ai_provider=None, user_id: Optional[int] = None, provider_override: Optional[str] = None):
         self.image_service = image_service
         self.ai_provider = ai_provider
+        self.user_id = user_id
+        self.provider_override = provider_override
         self._base_url = None
         # 搜索缓存，避免重复搜索
         self._search_cache = {}
         self._search_lock = asyncio.Lock()
+
+    async def _text_completion(self, *, prompt: str, **kwargs):
+        """调用角色为图片分析的模型"""
+        # 优先使用用户数据库配置获取模型设置
+        if self.user_id is not None:
+            from .db_config_service import get_user_role_provider
+            provider, role_settings = await get_user_role_provider(
+                self.user_id, "image_prompt", provider_override=self.provider_override
+            )
+            if role_settings.get("model"):
+                kwargs.setdefault("model", role_settings["model"])
+        elif self.ai_provider:
+            provider = self.ai_provider
+            if "model" not in kwargs:
+                role_settings = ai_config.get_model_config_for_role("image_prompt", provider_override=self.provider_override)
+                if role_settings.get("model"):
+                    kwargs["model"] = role_settings["model"]
+        else:
+            provider, role_settings = get_role_provider("image_prompt", provider_override=self.provider_override)
+            if role_settings.get("model"):
+                kwargs.setdefault("model", role_settings["model"])
+        prompt = SystemPrompts.with_text_cache_prefix(prompt)
+        return await provider.text_completion(prompt=prompt, **kwargs)
+
 
     def _get_base_url(self) -> str:
         """获取基础URL，用于构建绝对图片链接"""
@@ -52,17 +84,196 @@ class PPTImageProcessor:
             enabled_sources.append(ImageSource.AI_GENERATED)
         return enabled_sources
 
+    def _normalize_network_search_provider(self, provider: Optional[str]) -> str:
+        """Normalize provider string from config/UI."""
+        if not provider:
+            return ""
+        value = str(provider).strip().lower()
+        aliases = {
+            "pixbay": "pixabay",
+            "pxabay": "pixabay",
+            "unspalsh": "unsplash",
+        }
+        return aliases.get(value, value)
+
+    def _is_network_provider_configured(self, provider: str, image_config: Dict[str, Any]) -> bool:
+        """Check whether the given provider has usable credentials in the provided config."""
+        provider = self._normalize_network_search_provider(provider)
+        if provider == "unsplash":
+            key = image_config.get("unsplash_access_key")
+            return bool(key and str(key).strip())
+        if provider == "pixabay":
+            key = image_config.get("pixabay_api_key")
+            return bool(key and str(key).strip())
+        if provider == "searxng":
+            host = image_config.get("searxng_host")
+            return bool(host and str(host).strip())
+        return False
+
+    def _select_network_search_provider(self, image_config: Dict[str, Any]) -> Optional[str]:
+        """
+        Pick a working network search provider based on DB config:
+        - Prefer `default_network_search_provider` when configured.
+        - Otherwise fall back to any configured provider.
+        """
+        desired = self._normalize_network_search_provider(image_config.get("default_network_search_provider"))
+        if desired and self._is_network_provider_configured(desired, image_config):
+            return desired
+
+        for candidate in ("pixabay", "unsplash", "searxng"):
+            if self._is_network_provider_configured(candidate, image_config):
+                return candidate
+
+        return None
+
+    def _clamp_requirement_count(
+        self,
+        source: ImageSource,
+        raw_count: Any,
+        image_config: Dict[str, Any],
+        remaining_total: int,
+    ) -> int:
+        """将AI返回的图片数量限制在服务端配置范围内。"""
+        try:
+            count = int(raw_count)
+        except (TypeError, ValueError):
+            count = 0
+        if count <= 0 or remaining_total <= 0:
+            return 0
+
+        per_source_limits = {
+            ImageSource.LOCAL: int(image_config.get('max_local_images_per_slide', 2) or 2),
+            ImageSource.NETWORK: int(image_config.get('max_network_images_per_slide', 2) or 2),
+            ImageSource.AI_GENERATED: int(image_config.get('max_ai_images_per_slide', 1) or 1),
+        }
+        return max(0, min(count, per_source_limits.get(source, count), remaining_total))
+
+    def _clean_compact_text(self, text: Any, max_length: int = 160) -> str:
+        """压缩文本，便于作为搜索词或兜底提示词片段。"""
+        value = str(text or "").strip()
+        value = re.sub(r"[\r\n\t]+", " ", value)
+        value = re.sub(r"\s+", " ", value)
+        value = value.strip(" -_，。,.；;：:")
+        if len(value) > max_length:
+            value = value[:max_length].rsplit(" ", 1)[0] or value[:max_length]
+        return value
+
+    def _build_fallback_search_keywords(
+        self,
+        slide_title: str,
+        slide_content: str,
+        project_topic: str,
+        project_scenario: str,
+        requirement: Optional[ImageRequirement] = None,
+        max_length: int = 90,
+    ) -> str:
+        """不额外调用LLM的关键词兜底。"""
+        parts = [
+            requirement.description if requirement else "",
+            slide_title,
+            project_topic,
+            project_scenario,
+        ]
+        combined = " ".join(self._clean_compact_text(part, 40) for part in parts if part)
+        combined = re.sub(r"[^\w\u4e00-\u9fff\s-]+", " ", combined)
+        combined = re.sub(r"\s+", " ", combined).strip()
+        return self._truncate_search_query(combined or slide_title or project_topic or "presentation", max_length)
+
+    def _get_planned_search_keywords(
+        self,
+        requirement: ImageRequirement,
+        slide_title: str,
+        slide_content: str,
+        project_topic: str,
+        project_scenario: str,
+        max_length: int = 90,
+    ) -> str:
+        """优先使用一次图片规划返回的关键词，缺失时本地兜底，不再追加LLM调用。"""
+        keywords = self._clean_compact_text(requirement.search_keywords, max_length)
+        if not keywords:
+            keywords = self._build_fallback_search_keywords(
+                slide_title,
+                slide_content,
+                project_topic,
+                project_scenario,
+                requirement,
+                max_length=max_length,
+            )
+        return keywords
+
+    def _build_fallback_generation_prompt(
+        self,
+        slide_title: str,
+        slide_content: str,
+        project_topic: str,
+        project_scenario: str,
+        requirement: Optional[ImageRequirement],
+        image_index: int,
+    ) -> str:
+        """不额外调用LLM的AI图片提示词兜底。"""
+        purpose = requirement.purpose.value if requirement else "illustration"
+        description = requirement.description if requirement else ""
+        topic = self._clean_compact_text(project_topic, 80)
+        title = self._clean_compact_text(slide_title, 80)
+        desc = self._clean_compact_text(description or slide_content, 140)
+        return (
+            "Professional presentation visual, clean modern composition, "
+            f"topic: {topic}, slide: {title}, purpose: {purpose}, "
+            f"visual brief: {desc}, image {image_index}, no text, no watermark, "
+            "high quality, suitable for a 16:9 business slide."
+        )
+
+    def _parse_planned_dimensions(
+        self,
+        requirement_data: Dict[str, Any],
+        provider_key: str,
+        image_config: Dict[str, Any],
+    ) -> tuple:
+        """从一次规划结果中解析尺寸，缺失或非法时使用提供商首选尺寸。"""
+        planned_size = (
+            requirement_data.get("size")
+            or requirement_data.get("dimensions")
+            or {
+                "width": requirement_data.get("width"),
+                "height": requirement_data.get("height"),
+            }
+        )
+        parsed = self._normalize_resolution_value(planned_size)
+        options = self._get_resolution_options(provider_key, image_config)
+        if not options:
+            options = [(1792, 1024), (1024, 1792), (1024, 1024)]
+        if parsed and parsed in options:
+            return parsed
+        return options[0]
+
+    def _build_dimension_options_for_prompt(self, provider_key: str, image_config: Dict[str, Any]) -> str:
+        """构建AI可选尺寸说明，供一次规划同时选择尺寸。"""
+        options = self._get_resolution_options(provider_key, image_config) or [(1792, 1024), (1024, 1792), (1024, 1024)]
+        option_lines = []
+        for idx, (w, h) in enumerate(options[:6], start=1):
+            aspect = w / h
+            if aspect > 1.1:
+                orientation = "横向"
+            elif aspect < 0.9:
+                orientation = "竖向"
+            else:
+                orientation = "正方形"
+            option_lines.append(f"{idx}. {w}x{h}（{orientation}）")
+        return "\n".join(option_lines)
+
     async def process_slide_image(self, slide_data: Dict[str, Any], confirmed_requirements: Dict[str, Any],
                                  page_number: int, total_pages: int, template_html: str = "") -> Optional[SlideImagesCollection]:
         """处理幻灯片多图片生成/搜索/选择逻辑"""
         try:
-            # 检查是否启用图片生成服务
-            from .config_service import config_service
-            image_config = config_service.get_config_by_category('image_service')
+            # 检查是否启用图片生成服务 - 从用户数据库配置读取（非环境变量）
+            from .db_config_service import get_db_config_service
+            db_config_service = get_db_config_service()
+            image_config = await db_config_service.get_config_by_category('image_service', user_id=self.user_id)
 
             enable_image_service = image_config.get('enable_image_service', False)
+            logger.info(f"图片服务配置 (user_id={self.user_id}): enable_image_service={enable_image_service}")
             if not enable_image_service:
-                logger.debug("图片生成服务未启用")
+                logger.info(f"第{page_number}页: 图片生成服务未启用，跳过图片处理")
                 return None
 
             # 获取项目信息
@@ -136,10 +347,6 @@ class PPTImageProcessor:
                                            template_html: str = "", enabled_sources: List[ImageSource] = None,
                                            image_config: Dict[str, Any] = None) -> Optional[SlideImageRequirements]:
         """使用AI分析幻灯片的图片需求"""
-        if not self.ai_provider:
-            logger.warning("AI提供者未初始化")
-            return None
-
         # 提取幻灯片内容信息
         slide_title = slide_data.get('title', '')
         slide_content = slide_data.get('content_points', [])
@@ -162,6 +369,8 @@ class PPTImageProcessor:
                 max_network = image_config.get('max_network_images_per_slide', 2)
                 max_ai = image_config.get('max_ai_images_per_slide', 1)
                 max_total = image_config.get('max_total_images_per_slide', 3)
+                default_ai_provider = (image_config.get('default_ai_image_provider') or 'dalle').lower()
+                ai_dimension_options = self._build_dimension_options_for_prompt(default_ai_provider, image_config)
 
                 # 构建启用来源的说明
                 enabled_sources_desc = []
@@ -170,17 +379,21 @@ class PPTImageProcessor:
                 if ImageSource.NETWORK in enabled_sources:
                     enabled_sources_desc.append(f"network: 网络搜索图片，适合特定主题的高质量图片 (最多{max_network}张)")
                 if ImageSource.AI_GENERATED in enabled_sources:
-                    enabled_sources_desc.append(f"ai_generated: AI生成图片，适合定制化、创意性图片 (最多{max_ai}张)")
+                    enabled_sources_desc.append(
+                        f"ai_generated: AI生成图片，适合定制化、创意性图片 (最多{max_ai}张，"
+                        f"默认提供商{default_ai_provider})"
+                    )
 
                 # 构建包含模板HTML的提示词
                 template_context = ""
                 if template_html.strip():
+                    template_excerpt = strip_base64_image_payloads_for_prompt(template_html)[:500]
                     template_context = f"""
 当前PPT模板HTML参考：
-{template_html[:500]}...
+{template_excerpt}...
 """
 
-                prompt = f"""作为专业的PPT设计师，请分析以下幻灯片的图片需求。首先判断该页面内容是否需要或适合配图，如果不需要或不适合配图则返回0。
+                prompt = f"""作为专业的PPT设计师，请一次性完成以下幻灯片的图片规划。先判断该页面内容是否需要或适合配图，如果不需要或不适合配图则返回0；如果需要，请同时给出图片来源、数量、搜索关键词、AI生成尺寸和AI生成提示词。
 
 【项目信息】
 - 主题：{project_topic}
@@ -198,6 +411,10 @@ class PPTImageProcessor:
 
 【可用图片来源及限制】
 {chr(10).join(enabled_sources_desc)}
+
+【AI生成图片可选尺寸】
+当前AI图片提供商：{default_ai_provider}
+{ai_dimension_options}
 
 【图片用途说明】
 1. decoration: 装饰性图片，美化页面
@@ -235,6 +452,10 @@ class PPTImageProcessor:
 - 总图片数量不能超过{max_total}张
 - 只能使用已启用的图片来源
 - 每种来源都有数量限制，请严格遵守
+- 只允许从“AI生成图片可选尺寸”中选择尺寸
+- 对 local/network 需求必须直接给出 search_keywords，后续不会再调用LLM生成关键词
+- 对 ai_generated 需求必须直接给出 width、height 和 generation_prompts，后续不会再调用LLM选择尺寸或生成提示词
+- generation_prompts 必须是英文，每张图片一个提示词，长度不超过120词，避免文字、Logo、水印
 
 请以JSON格式返回分析结果，格式如下：
 {{
@@ -246,7 +467,11 @@ class PPTImageProcessor:
             "count": 数字,
             "purpose": "decoration/illustration/background/icon/chart_support/content_visual",
             "description": "具体需求描述",
-            "priority": 1-5
+            "priority": 1-5,
+            "search_keywords": "local/network使用的3-6个关键词；ai_generated可为空",
+            "width": 1792,
+            "height": 1024,
+            "generation_prompts": ["仅ai_generated必填，数组长度等于count，每项为英文图片生成提示词"]
         }}
     ],
     "reasoning": "分析理由，包括是否适合配图的判断依据"
@@ -257,6 +482,8 @@ class PPTImageProcessor:
 - 每种来源可以有多个需求项，支持不同用途
 - 优先级1-5，5为最高优先级
 - 严格遵守数量限制，避免页面过于拥挤
+- local/network的search_keywords要具体、可搜索；中文项目优先中文关键词，英文项目优先英文关键词
+- ai_generated的generation_prompts要可直接提交给图片生成服务
 - 必须返回有效的JSON格式，不要添加任何解释文字
 - 不要使用markdown代码块包装
 - 确保所有字符串值都用双引号包围
@@ -264,7 +491,7 @@ class PPTImageProcessor:
 
 请直接返回纯JSON格式的结果："""
 
-                response = await self.ai_provider.text_completion(
+                response = await self._text_completion(
                     prompt=prompt,
                     temperature=0.7
                 )
@@ -289,16 +516,77 @@ class PPTImageProcessor:
 
                 # 创建需求对象
                 requirements = SlideImageRequirements(page_number=page_number, requirements=[])
+                remaining_total = int(max_total or 0)
 
                 for req_data in result.get('requirements', []):
+                    source = ImageSource(req_data['source'])
+                    if source not in enabled_sources:
+                        logger.warning(f"AI返回未启用的图片来源，已忽略: {source.value}")
+                        continue
+
+                    count = self._clamp_requirement_count(
+                        source,
+                        req_data.get('count', 0),
+                        image_config,
+                        remaining_total,
+                    )
+                    if count <= 0:
+                        continue
+
+                    width = None
+                    height = None
+                    generation_prompts = None
+                    if source == ImageSource.AI_GENERATED:
+                        width, height = self._parse_planned_dimensions(
+                            req_data,
+                            default_ai_provider,
+                            image_config,
+                        )
+                        raw_prompts = req_data.get("generation_prompts") or req_data.get("image_prompts") or []
+                        if isinstance(raw_prompts, str):
+                            raw_prompts = [raw_prompts]
+                        generation_prompts = [
+                            self._clean_compact_text(prompt, 900)
+                            for prompt in raw_prompts
+                            if self._clean_compact_text(prompt, 900)
+                        ][:count]
+                        while len(generation_prompts) < count:
+                            generation_prompts.append(
+                                self._build_fallback_generation_prompt(
+                                    slide_title,
+                                    slide_content_text,
+                                    project_topic,
+                                    project_scenario,
+                                    None,
+                                    len(generation_prompts) + 1,
+                                )
+                            )
+
+                    search_keywords = self._clean_compact_text(req_data.get('search_keywords'), 160)
+                    if source in (ImageSource.LOCAL, ImageSource.NETWORK) and not search_keywords:
+                        search_keywords = self._build_fallback_search_keywords(
+                            slide_title,
+                            slide_content_text,
+                            project_topic,
+                            project_scenario,
+                            None,
+                        )
+
                     requirement = ImageRequirement(
-                        source=ImageSource(req_data['source']),
-                        count=req_data['count'],
+                        source=source,
+                        count=count,
                         purpose=ImagePurpose(req_data['purpose']),
                         description=req_data['description'],
-                        priority=req_data.get('priority', 1)
+                        priority=req_data.get('priority', 1),
+                        search_keywords=search_keywords or None,
+                        width=width,
+                        height=height,
+                        generation_prompts=generation_prompts,
                     )
                     requirements.add_requirement(requirement)
+                    remaining_total -= count
+                    if remaining_total <= 0:
+                        break
 
                 logger.info(f"AI分析第{page_number}页图片需求: {result.get('reasoning', '')}")
                 return requirements
@@ -333,6 +621,9 @@ class PPTImageProcessor:
     def _extract_json_from_response(self, content: str) -> Optional[str]:
         """从AI响应中提取JSON内容"""
         try:
+            # 移除可能的 think 内容
+            content = content.split("</think>")[-1]
+
             # 移除可能的markdown代码块标记
             content = content.strip()
 
@@ -381,9 +672,14 @@ class PPTImageProcessor:
                 logger.info("本地图片库为空，跳过本地图片选择")
                 return images
 
-            # 让AI生成搜索关键词
-            search_keywords = await self._ai_generate_local_search_keywords(
-                slide_title, slide_content, project_topic, project_scenario, requirement
+            # 优先复用一次图片规划中的关键词，避免为本地图片再调用LLM。
+            search_keywords = self._get_planned_search_keywords(
+                requirement,
+                slide_title,
+                slide_content,
+                project_topic,
+                project_scenario,
+                max_length=90,
             )
 
             if not search_keywords:
@@ -429,23 +725,32 @@ class PPTImageProcessor:
         """处理网络图片需求"""
         images = []
         try:
+            desired_provider = self._normalize_network_search_provider(
+                image_config.get("default_network_search_provider") or "unsplash"
+            )
+            provider = self._select_network_search_provider(image_config)
+
             # 检查是否有可用的网络搜索提供商
-            if not self._has_network_search_providers(image_config):
+            if not provider:
                 logger.warning("没有配置可用的网络搜索提供商")
                 # 添加详细的配置检查信息
-                from .config_service import get_config_service
-                config_service = get_config_service()
-                all_config = config_service.get_all_config()
-                default_provider = all_config.get('default_network_search_provider', 'unsplash')
-                logger.warning(f"默认网络搜索提供商: {default_provider}")
+                logger.warning(f"默认网络搜索提供商: {desired_provider}")
                 logger.warning(f"Unsplash API Key: {'已配置' if image_config.get('unsplash_access_key') else '未配置'}")
                 logger.warning(f"Pixabay API Key: {'已配置' if image_config.get('pixabay_api_key') else '未配置'}")
                 logger.warning(f"SearXNG Host: {'已配置' if image_config.get('searxng_host') else '未配置'}")
                 return images
+            if provider != desired_provider:
+                logger.warning(f"默认网络搜索提供商'{desired_provider}'不可用，降级使用'{provider}'")
 
-            # 让AI生成搜索关键词
-            search_query = await self._ai_generate_search_query(
-                slide_title, slide_content, project_topic, project_scenario, requirement
+            # 优先复用一次图片规划中的关键词，避免为网络搜索再调用LLM。
+            max_length = 100 if provider == 'pixabay' else 200
+            search_query = self._get_planned_search_keywords(
+                requirement,
+                slide_title,
+                slide_content,
+                project_topic,
+                project_scenario,
+                max_length=max_length,
             )
 
             if not search_query:
@@ -457,7 +762,9 @@ class PPTImageProcessor:
             # 搜索更多图片以便在下载失败时有备选
             search_count = min(requirement.count * 3, 20)  # 搜索3倍数量，但不超过20张
             # logger.info(f"开始网络搜索，关键词: {search_query}, 搜索数量: {search_count}")
-            network_images = await self._search_images_directly(search_query, search_count)
+            network_images = await self._search_images_directly(
+                search_query, search_count, image_config=image_config, default_provider=provider
+            )
             # logger.info(f"网络搜索返回 {len(network_images)} 张图片")
 
             # 下载网络图片到本地缓存文件夹，带重试机制
@@ -508,35 +815,7 @@ class PPTImageProcessor:
 
     def _has_network_search_providers(self, image_config: Dict[str, Any]) -> bool:
         """检查是否有可用的网络搜索提供商"""
-        try:
-            # 获取默认网络搜索提供商配置
-            from .config_service import get_config_service
-            config_service = get_config_service()
-            all_config = config_service.get_all_config()
-            default_provider = all_config.get('default_network_search_provider', 'unsplash')
-
-            # 检查默认提供商的API密钥是否配置
-            if default_provider == 'unsplash':
-                unsplash_key = image_config.get('unsplash_access_key')
-                return bool(unsplash_key and unsplash_key.strip())
-            elif default_provider == 'pixabay':
-                pixabay_key = image_config.get('pixabay_api_key')
-                return bool(pixabay_key and pixabay_key.strip())
-            elif default_provider == 'searxng':
-                searxng_host = image_config.get('searxng_host')
-                return bool(searxng_host and searxng_host.strip())
-
-            return False
-
-        except Exception as e:
-            logger.warning(f"Failed to check network search providers: {e}")
-            # 降级：检查是否有任何配置的API密钥
-            unsplash_key = image_config.get('unsplash_access_key')
-            pixabay_key = image_config.get('pixabay_api_key')
-            searxng_host = image_config.get('searxng_host')
-            return bool((unsplash_key and unsplash_key.strip()) or
-                       (pixabay_key and pixabay_key.strip()) or
-                       (searxng_host and searxng_host.strip()))
+        return bool(self._select_network_search_provider(image_config))
 
     async def _search_images_with_service(self, query: str, count: int) -> List[Dict[str, Any]]:
         """使用图片服务搜索图片"""
@@ -610,21 +889,41 @@ class PPTImageProcessor:
                 logger.warning("图片服务未初始化")
                 return images
 
+            # 重新加载用户特定的图片提供者配置（从数据库读取API密钥）
+            if self.user_id is not None:
+                await self.image_service.reload_providers_for_user(self.user_id)
+                logger.debug(f"已为用户 {self.user_id} 重新加载图片提供者配置")
+
             # 获取默认AI图片提供商
-            default_provider = image_config.get('default_ai_image_provider', 'dalle')
+            default_provider = (image_config.get('default_ai_image_provider') or 'dalle').lower()
             logger.info(f"使用AI图片提供商: {default_provider}")
 
-            # 让AI决定图片尺寸（对于多张图片，使用相同尺寸保持一致性）
-            width, height = await self._ai_decide_image_dimensions(
-                slide_title, slide_content, project_topic, project_scenario, requirement
-            )
+            # 尺寸和提示词来自一次图片规划；缺失时使用本地兜底，避免继续调用LLM。
+            if requirement.width and requirement.height:
+                width, height = int(requirement.width), int(requirement.height)
+            else:
+                resolution_options = self._get_resolution_options(default_provider, image_config)
+                width, height = (resolution_options[0] if resolution_options else (1792, 1024))
+
+            planned_prompts = [
+                self._clean_compact_text(prompt, 900)
+                for prompt in (requirement.generation_prompts or [])
+                if self._clean_compact_text(prompt, 900)
+            ]
 
             # 为每张图片生成不同的提示词
             for i in range(requirement.count):
-                # 让AI生成图片提示词
-                image_prompt = await self._ai_generate_image_prompt(
-                    slide_title, slide_content, project_topic, project_scenario,
-                    page_number, total_pages, template_html, requirement, i + 1
+                image_prompt = (
+                    planned_prompts[i]
+                    if i < len(planned_prompts)
+                    else self._build_fallback_generation_prompt(
+                        slide_title,
+                        slide_content,
+                        project_topic,
+                        project_scenario,
+                        requirement,
+                        i + 1,
+                    )
                 )
 
                 if not image_prompt:
@@ -640,9 +939,14 @@ class PPTImageProcessor:
                     provider = ImageProvider.SILICONFLOW
                 elif default_provider == 'stable_diffusion':
                     provider = ImageProvider.STABLE_DIFFUSION
+
+                elif default_provider == 'gemini':
+                    provider = ImageProvider.GEMINI
+                elif default_provider == 'openai_image':
+                    provider = ImageProvider.OPENAI_IMAGE
                 elif default_provider == 'pollinations':
                     provider = ImageProvider.POLLINATIONS
-
+      
                 generation_request = ImageGenerationRequest(
                     prompt=image_prompt,
                     provider=provider,
@@ -656,7 +960,11 @@ class PPTImageProcessor:
 
                 if result.success and result.image_info:
                     from .url_service import build_image_url
-                    absolute_url = build_image_url(result.image_info.image_id)
+                    absolute_url = build_image_url(
+                        result.image_info.image_id,
+                        width=result.image_info.metadata.width,
+                        height=result.image_info.metadata.height,
+                    )
 
                     slide_image = SlideImageInfo(
                         image_id=result.image_info.image_id,
@@ -723,7 +1031,14 @@ class PPTImageProcessor:
 
 
 
-    async def _search_images_directly(self, query: str, count: int) -> List[Dict[str, Any]]:
+    async def _search_images_directly(
+        self,
+        query: str,
+        count: int,
+        *,
+        image_config: Optional[Dict[str, Any]] = None,
+        default_provider: Optional[str] = None,
+    ) -> List[Dict[str, Any]]:
         """使用配置的默认网络搜索提供商搜索图片"""
         # 创建搜索缓存键
         search_key = f"direct_{query}_{count}"
@@ -742,32 +1057,35 @@ class PPTImageProcessor:
             config_manager = ImageServiceConfig()
             config = config_manager.get_config()
 
-            # 获取默认网络搜索提供商配置
-            from .config_service import get_config_service
-            config_service = get_config_service()
-            all_config = config_service.get_all_config()
-            default_provider = all_config.get('default_network_search_provider', 'unsplash')
+            provider_name = self._normalize_network_search_provider(
+                default_provider
+                or (image_config or {}).get("default_network_search_provider")
+                or "unsplash"
+            )
 
-            logger.debug(f"使用默认网络搜索提供商: {default_provider}")
+            logger.debug(f"使用默认网络搜索提供商: {provider_name}")
 
             # 根据配置的默认提供商创建相应的提供者
             provider = None
-            if default_provider == 'pixabay':
-                pixabay_config = config.get('pixabay', {})
+            if provider_name == 'pixabay':
+                pixabay_config = dict(config.get('pixabay', {}) or {})
+                pixabay_config['api_key'] = (image_config or {}).get('pixabay_api_key') or pixabay_config.get('api_key')
                 if not pixabay_config.get('api_key'):
                     logger.warning("Pixabay API key not configured")
                     return []
                 from .image.providers.pixabay_provider import PixabaySearchProvider
                 provider = PixabaySearchProvider(pixabay_config)
-            elif default_provider == 'searxng':
-                searxng_config = config.get('searxng', {})
+            elif provider_name == 'searxng':
+                searxng_config = dict(config.get('searxng', {}) or {})
+                searxng_config['host'] = (image_config or {}).get('searxng_host') or searxng_config.get('host')
                 if not searxng_config.get('host'):
                     logger.warning("SearXNG host not configured")
                     return []
                 from .image.providers.searxng_image_provider import SearXNGSearchProvider
                 provider = SearXNGSearchProvider(searxng_config)
             else:  # 默认使用unsplash
-                unsplash_config = config.get('unsplash', {})
+                unsplash_config = dict(config.get('unsplash', {}) or {})
+                unsplash_config['api_key'] = (image_config or {}).get('unsplash_access_key') or unsplash_config.get('api_key')
                 if not unsplash_config.get('api_key'):
                     logger.warning("Unsplash API key not configured")
                     return []
@@ -781,7 +1099,7 @@ class PPTImageProcessor:
 
             # 创建搜索请求
             # 根据不同提供商调整per_page参数
-            if default_provider == 'pixabay':
+            if provider_name == 'pixabay':
                 # Pixabay API 要求 per_page 范围为 3-200
                 per_page = max(3, min(count, 200))
             else:
@@ -890,14 +1208,18 @@ class PPTImageProcessor:
                         if result.success and result.image_info:
                             # 构建图床API的绝对URL
                             from .url_service import build_image_url
-                            absolute_url = build_image_url(result.image_info.image_id)
+                            absolute_url = build_image_url(
+                                result.image_info.image_id,
+                                width=result.image_info.metadata.width,
+                                height=result.image_info.metadata.height,
+                            )
 
                             return {
                                 'image_id': result.image_info.image_id,
                                 'absolute_url': absolute_url,
-                                'format': file_extension,
-                                'width': image_data.get('imageWidth'),
-                                'height': image_data.get('imageHeight')
+                                'format': result.image_info.metadata.format.value,
+                                'width': result.image_info.metadata.width,
+                                'height': result.image_info.metadata.height
                             }
                         else:
                             logger.error(f"上传网络图片到图床失败: {result.message}")
@@ -1135,10 +1457,6 @@ class PPTImageProcessor:
                                                requirement: ImageRequirement = None) -> Optional[str]:
         """使用AI生成本地图片搜索关键词"""
         try:
-            if not self.ai_provider:
-                logger.warning("AI提供者未初始化")
-                return None
-
             # 构建需求信息
             requirement_info = ""
             if requirement:
@@ -1167,7 +1485,7 @@ class PPTImageProcessor:
 示例格式：商务 会议 图表 business chart
 请只回复关键词，不要其他内容："""
 
-            response = await self.ai_provider.text_completion(
+            response = await self._text_completion(
                 prompt=prompt,
                 temperature=0.5
             )
@@ -1277,13 +1595,10 @@ class PPTImageProcessor:
 
     async def _ai_generate_search_query(self, slide_title: str, slide_content: str,
                                       project_topic: str, project_scenario: str,
-                                      requirement: ImageRequirement = None) -> Optional[str]:
+                                      requirement: ImageRequirement = None,
+                                      default_provider: Optional[str] = None) -> Optional[str]:
         """使用AI生成网络搜索关键词"""
         try:
-            if not self.ai_provider:
-                logger.warning("AI提供者未初始化")
-                return None
-
             # 检测项目语言
             project_language = self._detect_project_language(project_topic, slide_title, slide_content)
 
@@ -1325,7 +1640,7 @@ class PPTImageProcessor:
 示例格式：{example_format}
 请只回复关键词，不要其他内容："""
 
-            response = await self.ai_provider.text_completion(
+            response = await self._text_completion(
                 prompt=prompt,
                 temperature=0.5
             )
@@ -1333,13 +1648,10 @@ class PPTImageProcessor:
             search_query = response.content.strip()
 
             # 根据不同提供商截断查询
-            from .config_service import get_config_service
-            config_service = get_config_service()
-            all_config = config_service.get_all_config()
-            default_provider = all_config.get('default_network_search_provider', 'unsplash')
+            provider_name = self._normalize_network_search_provider(default_provider) or "unsplash"
 
             # Pixabay API的100字符限制，其他提供商使用更宽松的限制
-            max_length = 100 if default_provider == 'pixabay' else 200
+            max_length = 100 if provider_name == 'pixabay' else 200
             truncated_query = self._truncate_search_query(search_query, max_length)
 
             if len(search_query) > max_length:
@@ -1354,8 +1666,6 @@ class PPTImageProcessor:
 
     def _detect_project_language(self, project_topic: str, slide_title: str, slide_content: str) -> str:
         """检测项目语言"""
-        import re
-
         # 合并所有文本内容
         combined_text = f"{project_topic} {slide_title} {slide_content}"
 
@@ -1366,14 +1676,116 @@ class PPTImageProcessor:
         else:
             return "en"
 
+    def _normalize_resolution_value(self, value: Any) -> Optional[tuple]:
+        """将尺寸值规范化为(width, height)元组"""
+        if isinstance(value, str):
+            match = re.match(r"(\d+)\s*[x×]\s*(\d+)", value.strip())
+            if match:
+                try:
+                    return int(match.group(1)), int(match.group(2))
+                except (TypeError, ValueError):
+                    return None
+
+        if isinstance(value, dict):
+            width = value.get('width') or value.get('w')
+            height = value.get('height') or value.get('h')
+            try:
+                if width and height:
+                    return int(width), int(height)
+            except (TypeError, ValueError):
+                return None
+
+        if isinstance(value, (list, tuple)) and len(value) >= 2:
+            try:
+                return int(value[0]), int(value[1])
+            except (TypeError, ValueError):
+                return None
+
+        return None
+
+    def _get_resolution_options(self, provider: str, image_config: Dict[str, Any]) -> List[tuple]:
+        """获取指定提供商的可用分辨率列表（已去重、按配置优先顺序）"""
+        provider_key = (provider or image_config.get('default_ai_image_provider') or 'dalle').lower()
+
+        default_presets = {
+            'dalle': ["1792x1024", "1024x1792", "1024x1024"],
+            'openai_image': ["1536x1024", "1024x1536", "1024x1024"],
+            'siliconflow': ["1024x1024", "1024x2048", "1536x1024", "2048x1152", "1152x2048"],
+            'gemini': ["1024x1024", "1344x768", "768x1344"],
+            'pollinations': ["1024x1024", "1344x768", "768x1344", "1536x1024", "1024x1536"],
+
+            'default': ["1792x1024", "1024x1792", "1024x1024"]
+        }
+
+        presets = image_config.get('ai_image_resolution_presets')
+        parsed_presets = {}
+        if isinstance(presets, str) and presets.strip():
+            try:
+                parsed_presets = json.loads(presets)
+            except Exception as e:
+                logger.warning(f"Failed to parse ai_image_resolution_presets: {e}")
+        elif isinstance(presets, dict):
+            parsed_presets = presets
+
+        options: List[tuple] = []
+        provider_presets = parsed_presets.get(provider_key) if isinstance(parsed_presets, dict) else None
+        if provider_presets:
+            if not isinstance(provider_presets, list):
+                provider_presets = [provider_presets]
+            for value in provider_presets:
+                normalized = self._normalize_resolution_value(value)
+                if normalized:
+                    options.append(normalized)
+        
+        # 如果没有自定义预设，使用默认预设
+        if not options:
+            fallback_presets = default_presets.get(provider_key) or default_presets['default']
+            for value in fallback_presets:
+                normalized = self._normalize_resolution_value(value)
+                if normalized:
+                    options.append(normalized)
+
+        # 允许从单值配置中注入优先尺寸（如dalle_image_size），添加到列表开头
+        provider_size_keys = {
+            'dalle': 'dalle_image_size',
+            'siliconflow': 'siliconflow_image_size',
+        }
+        size_key = provider_size_keys.get(provider_key)
+        if size_key and image_config.get(size_key):
+            normalized_size = self._normalize_resolution_value(image_config.get(size_key))
+            if normalized_size and normalized_size not in options:
+                options.insert(0, normalized_size)
+
+        # 去重并保持顺序
+        unique_options = []
+        for opt in options:
+            if opt not in unique_options:
+                unique_options.append(opt)
+
+        return unique_options
+
     async def _ai_decide_image_dimensions(self, slide_title: str, slide_content: str,
                                         project_topic: str, project_scenario: str,
-                                        requirement: ImageRequirement = None) -> tuple:
+                                        requirement: ImageRequirement = None,
+                                        provider: Optional[str] = None,
+                                        image_config: Optional[Dict[str, Any]] = None) -> tuple:
         """使用AI决定图片的最佳尺寸"""
         try:
-            if not self.ai_provider:
-                logger.warning("AI提供者未初始化，使用默认尺寸")
-                return (2048, 1152)  # 默认16:9横向
+            config = image_config or {}
+            provider_key = (provider or config.get('default_ai_image_provider') or 'dalle').lower()
+
+            available_dimensions = self._get_resolution_options(provider_key, config)
+            if not available_dimensions:
+                available_dimensions = [(1792, 1024), (1024, 1792), (1024, 1024)]
+
+            # 限制选项数量，避免提示过长
+            if len(available_dimensions) > 6:
+                available_dimensions = available_dimensions[:6]
+
+            if len(available_dimensions) == 1:
+                selected_dimensions = available_dimensions[0]
+                logger.info(f"仅有一个可用尺寸，直接使用: {selected_dimensions[0]}x{selected_dimensions[1]} (提供商: {provider_key})")
+                return selected_dimensions
 
             # 构建需求信息
             requirement_info = ""
@@ -1384,6 +1796,20 @@ class PPTImageProcessor:
 - 描述：{requirement.description}
 - 优先级：{requirement.priority}
 """
+
+            option_lines = []
+            for idx, (w, h) in enumerate(available_dimensions, start=1):
+                aspect = w / h
+                if aspect > 1.1:
+                    orientation = "横向"
+                    use_case = "横向展示、背景或宽屏内容"
+                elif aspect < 0.9:
+                    orientation = "竖向"
+                    use_case = "人物肖像、竖版海报或移动端展示"
+                else:
+                    orientation = "正方形"
+                    use_case = "产品展示、图标或社交媒体"
+                option_lines.append(f"{idx}. {w}x{h} ({orientation}，适合{use_case})")
 
             prompt = f"""作为专业的PPT设计师，请根据以下信息为图片选择最佳的尺寸规格。
 
@@ -1398,11 +1824,8 @@ class PPTImageProcessor:
 {requirement_info}
 
 可选尺寸规格：
-1. 2048x1152 (16:9横向) - 适合：横向展示、风景、全屏背景、宽屏演示
-2. 1152x2048 (9:16竖向) - 适合：人物肖像、竖向图表、移动端展示
-3. 2048x2048 (1:1正方形) - 适合：产品展示、图标、对称构图、社交媒体
-4. 1920x1080 (16:9标准) - 适合：标准演示、视频截图、常规横向内容
-5. 1080x1920 (9:16标准) - 适合：手机屏幕、竖向海报、故事模式
+当前图片提供商：{provider_key}
+{chr(10).join(option_lines)}
 
 请根据内容特点、用途和展示效果选择最合适的尺寸。
 
@@ -1410,32 +1833,41 @@ class PPTImageProcessor:
 1. 考虑内容的视觉特点（横向/竖向/方形更适合）
 2. 考虑图片用途（背景/装饰/说明/图标等）
 3. 考虑PPT演示的整体效果
-4. 只回复对应的数字编号（1-5），不要其他内容"""
+4. 只回复对应的数字编号或尺寸值（如 1792x1024），不要其他内容"""
 
-            response = await self.ai_provider.text_completion(
+            response = await self._text_completion(
                 prompt=prompt,
                 temperature=0.3
             )
 
-            choice = response.content.strip()
+            choice_text = response.content.strip()
 
-            # 解析AI的选择
-            dimensions_map = {
-                "1": (2048, 1152),  # 16:9横向
-                "2": (1152, 2048),  # 9:16竖向
-                "3": (1024, 1024),  # 1:1正方形
-                "4": (1920, 1080),  # 16:9标准
-                "5": (1080, 1920),  # 9:16标准
-            }
+            # 先尝试解析显式的尺寸值
+            selected_dimensions = available_dimensions[0]
+            size_match = re.search(r"(\d+)\s*[x×]\s*(\d+)", choice_text)
+            if size_match:
+                candidate = (int(size_match.group(1)), int(size_match.group(2)))
+                for dims in available_dimensions:
+                    if dims == candidate:
+                        selected_dimensions = dims
+                        break
 
-            selected_dimensions = dimensions_map.get(choice, (2048, 1152))
-            logger.info(f"AI选择图片尺寸: {selected_dimensions[0]}x{selected_dimensions[1]} (选项{choice})")
+            # 如果未匹配到尺寸值，再尝试编号
+            if selected_dimensions == available_dimensions[0]:
+                index_match = re.search(r"(\d+)", choice_text)
+                if index_match:
+                    idx = int(index_match.group(1))
+                    if 1 <= idx <= len(available_dimensions):
+                        selected_dimensions = available_dimensions[idx - 1]
+
+            logger.info(f"AI选择图片尺寸: {selected_dimensions[0]}x{selected_dimensions[1]} (响应: {choice_text}, 提供商: {provider_key})")
 
             return selected_dimensions
 
         except Exception as e:
             logger.error(f"AI决定图片尺寸失败: {e}")
-            return (2048, 1152)  # 默认尺寸
+            fallback = available_dimensions[0] if 'available_dimensions' in locals() and available_dimensions else (1792, 1024)
+            return fallback  # 默认尺寸
 
     async def _ai_generate_image_prompt(self, slide_title: str, slide_content: str, project_topic: str,
                                       project_scenario: str, page_number: int, total_pages: int,
@@ -1443,16 +1875,13 @@ class PPTImageProcessor:
                                       image_index: int = 1) -> Optional[str]:
         """使用AI生成图片生成提示词"""
         try:
-            if not self.ai_provider:
-                logger.warning("AI提供者未初始化")
-                return None
-
             # 构建包含模板HTML的提示词
             template_context = ""
             if template_html.strip():
+                template_excerpt = strip_base64_image_payloads_for_prompt(template_html)[:500]
                 template_context = f"""
 当前PPT模板HTML参考：
-{template_html[:500]}...
+{template_excerpt}...
 """
 
             # 构建需求信息
@@ -1505,7 +1934,7 @@ class PPTImageProcessor:
 
 请生成一个完整的英文提示词（不超过120词），直接输出提示词，不要添加任何其他内容"""
 
-            response = await self.ai_provider.text_completion(
+            response = await self._text_completion(
                 prompt=prompt,
                 temperature=0.7
             )
@@ -1522,9 +1951,6 @@ class PPTImageProcessor:
                                  project_scenario: str, page_number: int, total_pages: int) -> bool:
         """使用AI判断该页是否需要或适合插入图片"""
         try:
-            if not self.ai_provider:
-                logger.warning("AI提供者未初始化，默认不添加图片")
-                return False
 
             # 提取幻灯片内容信息
             slide_title = slide_data.get('title', '')
@@ -1573,7 +1999,7 @@ class PPTImageProcessor:
 
 请基于以上标准进行专业判断，只回复"是"或"否"："""
 
-            response = await self.ai_provider.text_completion(
+            response = await self._text_completion(
                 prompt=prompt,
                 temperature=0.7
             )
@@ -1596,9 +2022,6 @@ class PPTImageProcessor:
                 logger.warning("没有图片需要插入")
                 return slide_html
 
-            if not self.ai_provider:
-                logger.warning("AI提供者未初始化，使用默认插入逻辑")
-                return await self._insert_images_with_default_logic(slide_html, images_collection, slide_title)
 
             # 准备图片信息
             images_info = []
@@ -1646,7 +2069,7 @@ class PPTImageProcessor:
 - **页眉页脚保持原样**
 """
             # 调用AI进行智能插入
-            response = await self.ai_provider.text_completion(
+            response = await self._text_completion(
                 prompt=prompt,
                 temperature=0.3
             )
